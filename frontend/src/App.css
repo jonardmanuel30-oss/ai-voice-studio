@@ -199,6 +199,28 @@
   font-weight: 600;
 }
 
+.voice-preview-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.preview-note {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.chunk-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: #c7d2fe;
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
 .primary-btn {
   width: 100%;
   display: inline-flex;

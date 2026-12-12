@@ -1,8 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { buildDownloadUrl, fetchHealth, fetchVoices, generateSpeech } from "./api.js";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  buildDownloadUrl,
+  fetchHealth,
+  fetchVoices,
+  generateSpeech,
+  requestVoicePreview,
+} from "./api.js";
 import "./App.css";
 
-const MAX_CHARS = 5000;
+const DEFAULT_MAX_CHARS = 25000;
+const CHUNK_ESTIMATE_CHARS = 350;
 
 const SAMPLE_PROMPTS = [
   {
@@ -14,13 +21,17 @@ const SAMPLE_PROMPTS = [
     text: "Rain tapped softly against the studio window as the evening broadcast began, carrying a calm voice across the quiet city.",
   },
   {
-    label: "Quick test",
-    text: "Testing one, two, three. Audio clarity and pacing sound great!",
+    label: "Multi-paragraph",
+    text:
+      "Building a local voice studio means your scripts stay private on your own laptop, without subscriptions or usage limits.\n\n" +
+      "When you paste a longer article or story, AI Voice Studio automatically splits the text at natural sentence and paragraph breaks so your computer processes it smoothly one chunk at a time.\n\n" +
+      "Once every segment is synthesized, the pieces are stitched together with gentle pauses into a single clean WAV track.",
   },
 ];
 
 export default function App() {
   const [backendStatus, setBackendStatus] = useState("checking"); // checking | ready | offline
+  const [maxChars, setMaxChars] = useState(DEFAULT_MAX_CHARS);
   const [voices, setVoices] = useState([]);
   const [languages, setLanguages] = useState([]);
 
@@ -34,14 +45,40 @@ export default function App() {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [errorMessage, setErrorMessage] = useState("");
 
+  const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [isPreviewPlaying, setIsPreviewPlaying] = useState(false);
+  const [previewStatusNote, setPreviewStatusNote] = useState("");
+  const previewAudioRef = useRef(null);
+
   const [currentClip, setCurrentClip] = useState(null);
   const [sessionClips, setSessionClips] = useState([]);
+
+  const stopPreviewPlayback = useCallback(() => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.currentTime = 0;
+      previewAudioRef.current = null;
+    }
+    setIsPreviewPlaying(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+        previewAudioRef.current = null;
+      }
+    };
+  }, []);
 
   const loadBackendData = useCallback(async () => {
     setBackendStatus("checking");
     setErrorMessage("");
     try {
       const health = await fetchHealth();
+      if (typeof health.max_text_length === "number" && health.max_text_length > 0) {
+        setMaxChars(health.max_text_length);
+      }
       if (!health.model_files_present) {
         setBackendStatus("offline");
         setErrorMessage(
@@ -93,6 +130,8 @@ export default function App() {
   }, [voices, selectedLang]);
 
   const handleLanguageChange = (newLang) => {
+    stopPreviewPlayback();
+    setPreviewStatusNote("");
     setSelectedLang(newLang);
     const matching = voices.filter((v) => v.language_code === newLang);
     if (matching.length > 0 && !matching.some((v) => v.id === selectedVoice)) {
@@ -100,10 +139,63 @@ export default function App() {
     }
   };
 
+  const handleVoiceChange = (newVoice) => {
+    stopPreviewPlayback();
+    setPreviewStatusNote("");
+    setSelectedVoice(newVoice);
+  };
+
+  const handlePreviewVoice = async () => {
+    if (isPreviewPlaying) {
+      stopPreviewPlayback();
+      return;
+    }
+    if (!selectedVoice || backendStatus !== "ready") {
+      return;
+    }
+
+    stopPreviewPlayback();
+    setErrorMessage("");
+    setIsPreviewLoading(true);
+    setPreviewStatusNote("Preparing sample...");
+
+    try {
+      const preview = await requestVoicePreview(selectedVoice);
+      const audio = new Audio(`${preview.audio_url}?v=${Date.now()}`);
+      previewAudioRef.current = audio;
+
+      audio.onended = () => {
+        setIsPreviewPlaying(false);
+        previewAudioRef.current = null;
+      };
+      audio.onerror = () => {
+        setIsPreviewPlaying(false);
+        previewAudioRef.current = null;
+        setErrorMessage("Could not play the voice preview audio.");
+      };
+
+      setIsPreviewPlaying(true);
+      setPreviewStatusNote(
+        preview.cached
+          ? `Cached (${preview.duration_seconds.toFixed(1)}s)`
+          : `Ready (${preview.duration_seconds.toFixed(1)}s)`
+      );
+      await audio.play();
+    } catch (err) {
+      setIsPreviewPlaying(false);
+      setPreviewStatusNote("");
+      setErrorMessage(err instanceof Error ? err.message : "Voice preview failed.");
+    } finally {
+      setIsPreviewLoading(false);
+    }
+  };
+
   const trimmedText = text.trim();
   const charCount = text.length;
   const wordCount = trimmedText ? trimmedText.split(/\s+/).length : 0;
-  const isOverLimit = charCount > MAX_CHARS;
+  const isOverLimit = charCount > maxChars;
+  const estimatedChunks =
+    charCount > CHUNK_ESTIMATE_CHARS ? Math.ceil(charCount / CHUNK_ESTIMATE_CHARS) : 1;
 
   const handleGenerate = async (event) => {
     event.preventDefault();
@@ -112,10 +204,11 @@ export default function App() {
       return;
     }
     if (isOverLimit) {
-      setErrorMessage(`Please keep text under ${MAX_CHARS.toLocaleString()} characters.`);
+      setErrorMessage(`Please keep text under ${maxChars.toLocaleString()} characters.`);
       return;
     }
 
+    stopPreviewPlayback();
     setErrorMessage("");
     setIsGenerating(true);
 
@@ -228,7 +321,7 @@ export default function App() {
             className="script-textarea"
             value={text}
             onChange={(e) => setText(e.target.value)}
-            placeholder="Type or paste the text you want to convert into speech..."
+            placeholder="Type or paste short or long text to convert into speech..."
             disabled={isGenerating}
           />
 
@@ -236,8 +329,13 @@ export default function App() {
             <span>
               {wordCount.toLocaleString()} {wordCount === 1 ? "word" : "words"}
             </span>
+            {estimatedChunks > 1 && (
+              <span className="chunk-badge">
+                Long script · ~{estimatedChunks} chunks (auto-stitched)
+              </span>
+            )}
             <span className={isOverLimit ? "over-limit" : ""}>
-              {charCount.toLocaleString()} / {MAX_CHARS.toLocaleString()} characters
+              {charCount.toLocaleString()} / {maxChars.toLocaleString()} characters
             </span>
           </div>
         </section>
@@ -275,7 +373,7 @@ export default function App() {
               id="voice-select"
               className="field-control"
               value={selectedVoice}
-              onChange={(e) => setSelectedVoice(e.target.value)}
+              onChange={(e) => handleVoiceChange(e.target.value)}
               disabled={backendStatus !== "ready" || isGenerating}
             >
               {filteredVoices.map((voice) => (
@@ -284,6 +382,29 @@ export default function App() {
                 </option>
               ))}
             </select>
+
+            <div className="voice-preview-row">
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={handlePreviewVoice}
+                disabled={backendStatus !== "ready" || isGenerating || isPreviewLoading}
+              >
+                {isPreviewLoading ? (
+                  <>
+                    <span className="spinner" aria-hidden="true" />
+                    Previewing...
+                  </>
+                ) : isPreviewPlaying ? (
+                  "Stop Preview"
+                ) : (
+                  "Preview Voice"
+                )}
+              </button>
+              {previewStatusNote && (
+                <span className="preview-note">{previewStatusNote}</span>
+              )}
+            </div>
           </div>
 
           <div className="field-group">
@@ -379,6 +500,9 @@ export default function App() {
             <span className="meta-pill">
               Duration: {currentClip.duration_seconds.toFixed(2)}s
             </span>
+            {currentClip.chunks_count > 1 && (
+              <span className="meta-pill">Chunks: {currentClip.chunks_count}</span>
+            )}
             <span className="meta-pill">{currentClip.sample_rate} Hz WAV</span>
             <span className="meta-pill">
               Generated in {currentClip.generation_seconds.toFixed(2)}s
@@ -403,6 +527,7 @@ export default function App() {
                       <div className="session-meta">
                         {clip.voice} · {clip.speed.toFixed(2)}x ·{" "}
                         {clip.duration_seconds.toFixed(1)}s
+                        {clip.chunks_count > 1 ? ` · ${clip.chunks_count} chunks` : ""}
                       </div>
                     </div>
                     <button

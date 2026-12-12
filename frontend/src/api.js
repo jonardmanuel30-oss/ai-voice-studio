@@ -75,6 +75,25 @@ export async function generateSpeech({ text, voice, lang, speed }) {
   return response.json();
 }
 
+export async function requestVoicePreview(voiceId) {
+  let response;
+  try {
+    response = await fetch(`/api/voices/${encodeURIComponent(voiceId)}/preview`, {
+      method: "POST",
+    });
+  } catch {
+    throw new Error(
+      "Cannot reach the local backend to preview this voice. Check that Uvicorn is running."
+    );
+  }
+  if (!response.ok) {
+    throw new Error(
+      await parseErrorMessage(response, `Voice preview failed (${response.status}).`)
+    );
+  }
+  return response.json();
+}
+
 export function buildDownloadUrl(audioUrl, customFilename) {
   const params = new URLSearchParams({ download: "true" });
   if (customFilename && customFilename.trim()) {
