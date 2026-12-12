@@ -543,36 +543,45 @@
   color: var(--text-muted);
 }
 
-.google-signin-section {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-}
-
-.google-btn-container {
-  min-height: 44px;
-  display: flex;
-  justify-content: center;
+.google-custom-btn {
   width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 11px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+  font-size: 0.94rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, opacity 0.15s ease;
 }
 
-.auth-trust-note {
-  margin: 2px 0 0;
-  font-size: 0.8rem;
-  color: var(--text-muted);
-  text-align: center;
+.google-custom-btn:hover:not(:disabled) {
+  border-color: var(--accent-bright);
+  background: #1c2836;
 }
 
-.iframe-tip {
-  margin: 4px 0 0;
-  font-size: 0.8rem;
-  color: var(--text-muted);
-  text-align: center;
+.google-custom-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
-.iframe-tip a {
+.password-toggle-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
   color: var(--accent-bright);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.password-toggle-btn:hover {
+  text-decoration: underline;
 }
 
 .auth-divider {

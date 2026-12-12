@@ -18,6 +18,7 @@ class UserRecord:
     email: str
     name: str
     plan: str
+    password_hash: str
     created_at: str
     last_login_at: str
 
@@ -62,11 +63,20 @@ class HistoryDatabase:
                     email TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     plan TEXT NOT NULL DEFAULT 'free',
+                    password_hash TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     last_login_at TEXT NOT NULL
                 )
                 """
             )
+            user_columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "password_hash" not in user_columns:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS generations (
@@ -121,6 +131,7 @@ class HistoryDatabase:
             email=str(row["email"]),
             name=str(row["name"]),
             plan=str(row["plan"]),
+            password_hash=str(row["password_hash"]),
             created_at=str(row["created_at"]),
             last_login_at=str(row["last_login_at"]),
         )
@@ -156,8 +167,8 @@ class HistoryDatabase:
             if existing is None:
                 conn.execute(
                     """
-                    INSERT INTO users (email, name, plan, created_at, last_login_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO users (email, name, plan, password_hash, created_at, last_login_at)
+                    VALUES (?, ?, ?, '', ?, ?)
                     """,
                     (normalized_email, clean_name, default_plan, now_iso, now_iso),
                 )
@@ -176,6 +187,46 @@ class HistoryDatabase:
             ).fetchone()
         assert row is not None
         return self._row_to_user(row)
+
+    def create_email_user(
+        self,
+        email: str,
+        name: str,
+        password_hash: str,
+        default_plan: str = "free",
+    ) -> UserRecord | None:
+        """Create a new email+password user; returns None if email already exists."""
+        normalized_email = email.strip().lower()
+        clean_name = name.strip() or normalized_email.split("@")[0]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT email FROM users WHERE email = ?",
+                (normalized_email,),
+            ).fetchone()
+            if existing is not None:
+                return None
+            conn.execute(
+                """
+                INSERT INTO users (email, name, plan, password_hash, created_at, last_login_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (normalized_email, clean_name, default_plan, password_hash, now_iso, now_iso),
+            )
+            row = conn.execute(
+                "SELECT * FROM users WHERE email = ?",
+                (normalized_email,),
+            ).fetchone()
+        return self._row_to_user(row) if row is not None else None
+
+    def touch_user_login(self, email: str) -> None:
+        normalized_email = email.strip().lower()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET last_login_at = ? WHERE email = ?",
+                (now_iso, normalized_email),
+            )
 
     def get_user(self, email: str) -> UserRecord | None:
         normalized_email = email.strip().lower()

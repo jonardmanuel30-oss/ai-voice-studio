@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { loginWithGoogleCredential, loginWithPasscode } from "../api.js";
+import {
+  loginWithEmail,
+  loginWithGoogleAccessToken,
+  loginWithPasscode,
+  registerWithEmail,
+} from "../api.js";
 
 const GOOGLE_GSI_SRC = "https://accounts.google.com/gsi/client";
 
 function loadGoogleIdentityScript() {
   return new Promise((resolve, reject) => {
-    if (window.google?.accounts?.id) {
+    if (window.google?.accounts?.oauth2) {
       resolve(window.google);
       return;
     }
@@ -61,6 +66,29 @@ function BrandWaveformIcon() {
   );
 }
 
+function GoogleLogoIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+      <path
+        fill="#EA4335"
+        d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+      />
+      <path
+        fill="#4285F4"
+        d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+      />
+      <path
+        fill="#34A853"
+        d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+      />
+    </svg>
+  );
+}
+
 const SHOWCASE_FEATURES = [
   {
     title: "Multi-Speaker Dialogue Studio",
@@ -80,22 +108,26 @@ const SHOWCASE_FEATURES = [
 ];
 
 export default function LoginGate({
+  emailAuthEnabled,
   googleEnabled,
   googleClientId,
   passwordEnabled,
   onUnlocked,
 }) {
   const [authMode, setAuthMode] = useState("signin"); // signin | signup
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [studioPasscode, setStudioPasscode] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [isGoogleReady, setIsGoogleReady] = useState(false);
   const [error, setError] = useState("");
-  const googleButtonRef = useRef(null);
+
+  const tokenClientRef = useRef(null);
   const onUnlockedRef = useRef(onUnlocked);
   onUnlockedRef.current = onUnlocked;
-
-  const isEmbeddedIframe =
-    typeof window !== "undefined" && window.self !== window.top;
 
   useEffect(() => {
     if (!googleEnabled || !googleClientId) {
@@ -107,41 +139,46 @@ export default function LoginGate({
 
     loadGoogleIdentityScript()
       .then((googleObj) => {
-        if (cancelled || !googleObj?.accounts?.id || !googleButtonRef.current) {
+        if (cancelled || !googleObj?.accounts?.oauth2) {
           return;
         }
 
-        googleObj.accounts.id.initialize({
+        tokenClientRef.current = googleObj.accounts.oauth2.initTokenClient({
           client_id: googleClientId,
-          ux_mode: "popup",
-          callback: async (response) => {
-            if (!response?.credential) {
-              setError("Google Sign-In did not return a credential.");
+          scope: "openid email profile",
+          callback: async (tokenResponse) => {
+            if (tokenResponse?.error) {
+              setIsGoogleLoading(false);
+              if (tokenResponse.error !== "popup_closed_by_user") {
+                setError("Google Sign-In was cancelled or blocked. Please try again.");
+              }
               return;
             }
+            if (!tokenResponse?.access_token) {
+              setIsGoogleLoading(false);
+              setError("Google Sign-In did not return an access token.");
+              return;
+            }
+
             setError("");
-            setIsSubmitting(true);
+            setIsGoogleLoading(true);
             try {
-              await loginWithGoogleCredential(response.credential);
+              await loginWithGoogleAccessToken(tokenResponse.access_token);
               onUnlockedRef.current();
             } catch (err) {
               setError(
                 err instanceof Error ? err.message : "Google Sign-In failed."
               );
             } finally {
-              setIsSubmitting(false);
+              setIsGoogleLoading(false);
             }
           },
-        });
-
-        googleButtonRef.current.innerHTML = "";
-        googleObj.accounts.id.renderButton(googleButtonRef.current, {
-          type: "standard",
-          theme: "filled_black",
-          size: "large",
-          text: authMode === "signup" ? "signup_with" : "signin_with",
-          shape: "rectangular",
-          width: 340,
+          error_callback: () => {
+            setIsGoogleLoading(false);
+            setError(
+              "Google Sign-In popup was blocked or closed. Allow popups or sign in with email & password below."
+            );
+          },
         });
         setIsGoogleReady(true);
       })
@@ -158,11 +195,67 @@ export default function LoginGate({
     return () => {
       cancelled = true;
     };
-  }, [googleEnabled, googleClientId, authMode]);
+  }, [googleEnabled, googleClientId]);
+
+  const handleGoogleButtonClick = () => {
+    if (!tokenClientRef.current) {
+      setError("Google Sign-In is still loading. Please try again in a second.");
+      return;
+    }
+    setError("");
+    setIsGoogleLoading(true);
+    tokenClientRef.current.requestAccessToken({ prompt: "select_account" });
+  };
+
+  const handleEmailSubmit = async (event) => {
+    event.preventDefault();
+    const cleanedEmail = email.trim();
+    if (!cleanedEmail) {
+      setError("Please enter your email address.");
+      return;
+    }
+    if (!password) {
+      setError("Please enter your password.");
+      return;
+    }
+    if (authMode === "signup" && password.length < 8) {
+      setError("Password must be at least 8 characters long.");
+      return;
+    }
+
+    setError("");
+    setIsSubmitting(true);
+    try {
+      if (authMode === "signup") {
+        await registerWithEmail({
+          name: name.trim(),
+          email: cleanedEmail,
+          password,
+        });
+      } else {
+        await loginWithEmail({
+          email: cleanedEmail,
+          password,
+        });
+      }
+      setPassword("");
+      onUnlocked();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : authMode === "signup"
+            ? "Could not create account."
+            : "Invalid email or password."
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
   const handlePasscodeSubmit = async (event) => {
     event.preventDefault();
-    if (!password.trim()) {
+    if (!studioPasscode.trim()) {
       setError("Please enter the studio passcode.");
       return;
     }
@@ -170,8 +263,8 @@ export default function LoginGate({
     setError("");
     setIsSubmitting(true);
     try {
-      await loginWithPasscode(password);
-      setPassword("");
+      await loginWithPasscode(studioPasscode);
+      setStudioPasscode("");
       onUnlocked();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Incorrect passcode.");
@@ -181,6 +274,7 @@ export default function LoginGate({
   };
 
   const isSignUp = authMode === "signup";
+  const busy = isSubmitting || isGoogleLoading;
 
   return (
     <div className="auth-split-shell">
@@ -195,11 +289,9 @@ export default function LoginGate({
             {isSignUp ? "Create an account" : "Welcome back"}
           </h1>
           <p className="auth-subheading">
-            {googleEnabled
-              ? isSignUp
-                ? "Sign up with your Google account to start creating AI voiceovers."
-                : "Sign in with Google to open your AI Voice Studio workspace."
-              : "Enter your studio passcode to continue."}
+            {isSignUp
+              ? "Start generating studio-quality AI voiceovers in seconds."
+              : "Sign in to your AI Voice Studio workspace."}
           </p>
 
           {error && (
@@ -209,44 +301,115 @@ export default function LoginGate({
           )}
 
           {googleEnabled && (
-            <div className="google-signin-section">
-              <div ref={googleButtonRef} className="google-btn-container" />
-              {!isGoogleReady && !error && (
-                <p className="preview-note" style={{ textAlign: "center" }}>
-                  Loading Google Sign-In...
-                </p>
+            <button
+              type="button"
+              className="google-custom-btn"
+              onClick={handleGoogleButtonClick}
+              disabled={busy || !isGoogleReady}
+            >
+              {isGoogleLoading ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  Connecting to Google...
+                </>
+              ) : (
+                <>
+                  <GoogleLogoIcon />
+                  <span>
+                    {isSignUp ? "Sign up with Google" : "Continue with Google"}
+                  </span>
+                </>
               )}
-              {isSubmitting && (
-                <p className="preview-note" style={{ textAlign: "center" }}>
-                  Signing you in...
-                </p>
-              )}
-              <p className="auth-trust-note">
-                Fast, one-click authentication with Gmail — no passwords to remember.
-              </p>
-              {isEmbeddedIframe && (
-                <p className="iframe-tip">
-                  If the Google popup is blocked inside an embedded frame,{" "}
-                  <a
-                    href={window.location.href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    open the direct studio URL in a new tab
-                  </a>
-                  .
-                </p>
-              )}
-            </div>
+            </button>
           )}
 
-          {googleEnabled && passwordEnabled && (
+          {googleEnabled && emailAuthEnabled && (
             <div className="auth-divider" role="separator">
-              <span>or continue with passcode</span>
+              <span>or</span>
             </div>
           )}
 
-          {passwordEnabled && (
+          {emailAuthEnabled && (
+            <form onSubmit={handleEmailSubmit}>
+              {isSignUp && (
+                <div className="field-group">
+                  <label className="field-label-row" htmlFor="auth-name">
+                    <span>Full Name</span>
+                  </label>
+                  <input
+                    id="auth-name"
+                    className="field-control"
+                    type="text"
+                    autoComplete="name"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="Your name"
+                    disabled={busy}
+                  />
+                </div>
+              )}
+
+              <div className="field-group">
+                <label className="field-label-row" htmlFor="auth-email">
+                  <span>Email</span>
+                </label>
+                <input
+                  id="auth-email"
+                  className="field-control"
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@gmail.com"
+                  disabled={busy}
+                  required
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label-row" htmlFor="auth-password">
+                  <span>Password</span>
+                  <button
+                    type="button"
+                    className="password-toggle-btn"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                  >
+                    {showPassword ? "Hide" : "Show"}
+                  </button>
+                </label>
+                <input
+                  id="auth-password"
+                  className="field-control"
+                  type={showPassword ? "text" : "password"}
+                  autoComplete={isSignUp ? "new-password" : "current-password"}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={isSignUp ? "At least 8 characters" : "Enter your password"}
+                  disabled={busy}
+                  required
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="primary-btn"
+                disabled={busy || !email.trim() || !password}
+              >
+                {isSubmitting ? (
+                  <>
+                    <span className="spinner" aria-hidden="true" />
+                    {isSignUp ? "Creating account..." : "Signing in..."}
+                  </>
+                ) : isSignUp ? (
+                  "Sign up"
+                ) : (
+                  "Sign in"
+                )}
+              </button>
+            </form>
+          )}
+
+          {passwordEnabled && !emailAuthEnabled && (
             <form onSubmit={handlePasscodeSubmit}>
               <div className="field-group">
                 <label className="field-label-row" htmlFor="studio-passcode">
@@ -257,32 +420,24 @@ export default function LoginGate({
                   className="field-control"
                   type="password"
                   autoComplete="current-password"
-                  autoFocus={!googleEnabled}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  value={studioPasscode}
+                  onChange={(e) => setStudioPasscode(e.target.value)}
                   placeholder="Enter passcode..."
-                  disabled={isSubmitting}
+                  disabled={busy}
                 />
               </div>
 
               <button
                 type="submit"
                 className="primary-btn"
-                disabled={isSubmitting || !password.trim()}
+                disabled={busy || !studioPasscode.trim()}
               >
-                {isSubmitting ? (
-                  <>
-                    <span className="spinner" aria-hidden="true" />
-                    Signing in...
-                  </>
-                ) : (
-                  "Continue"
-                )}
+                {isSubmitting ? "Signing in..." : "Continue"}
               </button>
             </form>
           )}
 
-          {googleEnabled && (
+          {(emailAuthEnabled || googleEnabled) && (
             <div className="auth-switch-row">
               <span>
                 {isSignUp ? "Already have an account?" : "Don't have an account?"}
@@ -302,7 +457,7 @@ export default function LoginGate({
 
           <p className="auth-legal-note">
             Voice synthesis powered by Kokoro-82M (Apache-2.0). Your scripts and audio
-            remain private to your signed-in account.
+            remain private to your account.
           </p>
         </div>
       </main>

@@ -16,9 +16,13 @@ from auth import (
     AuthForbiddenError,
     AuthInvalidCredentialError,
     AuthManager,
+    MIN_USER_PASSWORD_LENGTH,
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
     SessionUser,
+    hash_password,
+    normalize_and_validate_email,
+    verify_password_hash,
 )
 from config import get_cors_origins, get_frontend_dist_dir, get_max_history_items
 from database import HistoryDatabase, HistoryEntry
@@ -112,8 +116,20 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=256)
 
 
+class EmailRegisterRequest(BaseModel):
+    name: str = Field(default="", max_length=80)
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class EmailLoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
 class GoogleLoginRequest(BaseModel):
-    credential: str = Field(..., min_length=10, max_length=8192)
+    credential: str | None = Field(default=None, max_length=8192)
+    access_token: str | None = Field(default=None, max_length=8192)
 
 
 class AuthUserResponse(BaseModel):
@@ -126,6 +142,7 @@ class AuthUserResponse(BaseModel):
 class AuthStatusResponse(BaseModel):
     auth_enabled: bool
     authenticated: bool
+    email_auth_enabled: bool = False
     google_enabled: bool = False
     google_client_id: str | None = None
     password_enabled: bool = False
@@ -279,6 +296,7 @@ def create_app(
         return AuthStatusResponse(
             auth_enabled=auth_manager.enabled,
             authenticated=authenticated,
+            email_auth_enabled=auth_manager.email_auth_enabled,
             google_enabled=auth_manager.google_enabled,
             google_client_id=auth_manager.google_client_id,
             password_enabled=auth_manager.password_enabled,
@@ -306,6 +324,108 @@ def create_app(
         user = auth_manager.parse_session_token(token)
         return _build_auth_status(authenticated=user is not None, user=user)
 
+    @api.post("/api/auth/register", response_model=AuthStatusResponse)
+    def auth_register_email(
+        payload: EmailRegisterRequest,
+        request: Request,
+        response: Response,
+    ) -> AuthStatusResponse:
+        if not auth_manager.email_auth_enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="Email sign-up is not enabled on this server.",
+            )
+
+        client_key = _client_ip(request)
+        if auth_manager.is_rate_limited(client_key):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many attempts. Please wait a few minutes and try again.",
+            )
+
+        try:
+            email = normalize_and_validate_email(payload.email)
+            auth_manager.check_email_allowed(email)
+        except AuthForbiddenError as exc:
+            auth_manager.record_failed_attempt(client_key)
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except AuthInvalidCredentialError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if len(payload.password) < MIN_USER_PASSWORD_LENGTH:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Password must be at least {MIN_USER_PASSWORD_LENGTH} characters long.",
+            )
+
+        pw_hash = hash_password(payload.password)
+        display_name = payload.name.strip() or email.split("@")[0]
+        created = history_db.create_email_user(
+            email=email,
+            name=display_name,
+            password_hash=pw_hash,
+        )
+        if created is None:
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists. Please sign in instead.",
+            )
+
+        auth_manager.clear_attempts(client_key)
+        user = SessionUser(email=created.email, name=created.name, method="email")
+        _set_session_cookie(request, response, user)
+        return _build_auth_status(authenticated=True, user=user)
+
+    @api.post("/api/auth/login-email", response_model=AuthStatusResponse)
+    def auth_login_email(
+        payload: EmailLoginRequest,
+        request: Request,
+        response: Response,
+    ) -> AuthStatusResponse:
+        if not auth_manager.email_auth_enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="Email login is not enabled on this server.",
+            )
+
+        client_key = _client_ip(request)
+        if auth_manager.is_rate_limited(client_key):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed sign-in attempts. Please wait a few minutes and try again.",
+            )
+
+        try:
+            email = normalize_and_validate_email(payload.email)
+        except AuthInvalidCredentialError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        db_user = history_db.get_user(email)
+        if db_user is None:
+            auth_manager.record_failed_attempt(client_key)
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+        if not db_user.password_hash:
+            raise HTTPException(
+                status_code=401,
+                detail="This email was registered with Google. Click 'Continue with Google' to sign in.",
+            )
+
+        if not verify_password_hash(payload.password, db_user.password_hash):
+            auth_manager.record_failed_attempt(client_key)
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+        try:
+            auth_manager.check_email_allowed(db_user.email)
+        except AuthForbiddenError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        history_db.touch_user_login(db_user.email)
+        auth_manager.clear_attempts(client_key)
+        user = SessionUser(email=db_user.email, name=db_user.name, method="email")
+        _set_session_cookie(request, response, user)
+        return _build_auth_status(authenticated=True, user=user)
+
     @api.post("/api/auth/google", response_model=AuthStatusResponse)
     def auth_google_login(
         payload: GoogleLoginRequest,
@@ -326,7 +446,12 @@ def create_app(
             )
 
         try:
-            user = auth_manager.verify_google_credential(payload.credential)
+            if payload.access_token and payload.access_token.strip():
+                user = auth_manager.verify_google_access_token(payload.access_token)
+            elif payload.credential and payload.credential.strip():
+                user = auth_manager.verify_google_credential(payload.credential)
+            else:
+                raise AuthInvalidCredentialError("Missing Google sign-in token.")
         except AuthForbiddenError as exc:
             auth_manager.record_failed_attempt(client_key)
             raise HTTPException(status_code=403, detail=str(exc)) from exc

@@ -79,6 +79,45 @@ export function loginWithPasscode(password) {
   );
 }
 
+export function registerWithEmail({ name, email, password }) {
+  return requestJson(
+    "/api/auth/register",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, email, password }),
+    },
+    "Unable to reach the server to create your account. Please try again.",
+    "Sign-up failed"
+  );
+}
+
+export function loginWithEmail({ email, password }) {
+  return requestJson(
+    "/api/auth/login-email",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password }),
+    },
+    "Unable to reach the server to sign in. Please try again.",
+    "Sign-in failed"
+  );
+}
+
+export function loginWithGoogleAccessToken(accessToken) {
+  return requestJson(
+    "/api/auth/google",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ access_token: accessToken }),
+    },
+    "Unable to verify your Google account right now. Please try again.",
+    "Google Sign-In failed"
+  );
+}
+
 export function loginWithGoogleCredential(credential) {
   return requestJson(
     "/api/auth/google",

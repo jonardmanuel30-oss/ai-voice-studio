@@ -19,6 +19,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MODELS_DIR=/app/models/kokoro \
     MODEL_FILENAME=kokoro-v1.0.int8.onnx \
     FRONTEND_DIST_DIR=/app/frontend/dist \
+    EMAIL_AUTH_ENABLED=true \
     LOW_MEMORY_MODE=true \
     ONNX_NUM_THREADS=1 \
     MAX_HISTORY_ITEMS=50 \

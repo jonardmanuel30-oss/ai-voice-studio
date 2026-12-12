@@ -47,6 +47,7 @@ export default function App() {
   const [studioMode, setStudioMode] = useState("single"); // single | dialogue
   const [authEnabled, setAuthEnabled] = useState(false);
   const [authConfig, setAuthConfig] = useState({
+    emailAuthEnabled: false,
     googleEnabled: false,
     googleClientId: null,
     passwordEnabled: false,
@@ -134,6 +135,7 @@ export default function App() {
 
       setAuthEnabled(Boolean(authStatus.auth_enabled));
       setAuthConfig({
+        emailAuthEnabled: Boolean(authStatus.email_auth_enabled),
         googleEnabled: Boolean(authStatus.google_enabled),
         googleClientId: authStatus.google_client_id || null,
         passwordEnabled: Boolean(authStatus.password_enabled),
@@ -387,6 +389,7 @@ export default function App() {
   if (authState === "locked") {
     return (
       <LoginGate
+        emailAuthEnabled={authConfig.emailAuthEnabled}
         googleEnabled={authConfig.googleEnabled}
         googleClientId={authConfig.googleClientId}
         passwordEnabled={authConfig.passwordEnabled}
@@ -437,7 +440,7 @@ export default function App() {
 
           {authEnabled && authState === "unlocked" && (
             <button type="button" className="secondary-btn" onClick={handleLogout}>
-              {currentUser?.method === "google" ? "Sign out" : "Lock"}
+              {currentUser?.email ? "Sign out" : "Lock"}
             </button>
           )}
         </div>

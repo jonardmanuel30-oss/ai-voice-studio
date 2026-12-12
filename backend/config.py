@@ -95,6 +95,11 @@ def get_allowed_emails() -> set[str]:
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
 
 
+def get_email_auth_enabled() -> bool:
+    raw = os.getenv("EMAIL_AUTH_ENABLED", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 def get_max_history_items() -> int:
     """Maximum saved generations to retain (0 disables auto-pruning)."""
     raw = os.getenv("MAX_HISTORY_ITEMS", "").strip()

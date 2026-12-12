@@ -249,3 +249,81 @@ def test_open_google_sign_in_and_multi_user_isolation(tmp_path: Path) -> None:
 
     # Alice's clip is still intact
     assert alice_client.get(alice_clip["audio_url"]).status_code == 200
+
+
+def test_email_and_password_register_login_and_google_access_token(tmp_path: Path) -> None:
+    def fake_access_verifier(access_token: str, client_id: str) -> dict[str, object]:
+        if access_token == "valid-google-access-token":
+            return {
+                "iss": "https://accounts.google.com",
+                "email": "gmailuser@gmail.com",
+                "email_verified": True,
+                "name": "Gmail User",
+            }
+        raise ValueError("Bad token")
+
+    engine = TTSEngine(output_dir=tmp_path / "audio")
+    db = HistoryDatabase(db_path=tmp_path / "history.db")
+    auth = AuthManager(
+        google_client_id="fake-client-id.apps.googleusercontent.com",
+        email_auth_enabled=True,
+        google_access_token_verifier=fake_access_verifier,
+    )
+    app = create_app(engine=engine, db=db, auth=auth)
+    client = TestClient(app)
+
+    status = client.get("/api/auth/status").json()
+    assert status["email_auth_enabled"] is True
+    assert status["google_enabled"] is True
+    assert status["authenticated"] is False
+
+    # Short password rejected (400)
+    r_short = client.post(
+        "/api/auth/register",
+        json={"name": "Sam", "email": "sam@example.com", "password": "short"},
+    )
+    assert r_short.status_code == 400
+
+    # Valid email + password sign-up logs user in immediately
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"name": "Sam", "email": "Sam@Example.com", "password": "strongpassword123"},
+    )
+    assert r_reg.status_code == 200
+    assert r_reg.json()["authenticated"] is True
+    assert r_reg.json()["user"]["email"] == "sam@example.com"
+    assert r_reg.json()["user"]["method"] == "email"
+
+    # Duplicate email returns 409
+    r_dup = client.post(
+        "/api/auth/register",
+        json={"name": "Sam2", "email": "sam@example.com", "password": "strongpassword123"},
+    )
+    assert r_dup.status_code == 409
+
+    # Logout, verify wrong password fails (401), then valid login succeeds
+    client.post("/api/auth/logout")
+    assert client.get("/api/history").status_code == 401
+    assert (
+        client.post(
+            "/api/auth/login-email",
+            json={"email": "sam@example.com", "password": "wrongpassword"},
+        ).status_code
+        == 401
+    )
+    r_login = client.post(
+        "/api/auth/login-email",
+        json={"email": "sam@example.com", "password": "strongpassword123"},
+    )
+    assert r_login.status_code == 200
+    assert client.get("/api/history").status_code == 200
+
+    # Custom Google button OAuth access_token flow also works cleanly
+    g_client = TestClient(app)
+    r_google = g_client.post(
+        "/api/auth/google",
+        json={"access_token": "valid-google-access-token"},
+    )
+    assert r_google.status_code == 200
+    assert r_google.json()["user"]["email"] == "gmailuser@gmail.com"
+    assert g_client.get("/api/history").status_code == 200
