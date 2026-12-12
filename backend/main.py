@@ -12,9 +12,14 @@ from pydantic import BaseModel, Field
 
 from database import HistoryDatabase, HistoryEntry
 from tts_engine import (
+    DEFAULT_TURN_PAUSE_MS,
+    DialogueSegmentInput,
+    MAX_DIALOGUE_SEGMENTS,
     MAX_SPEED,
     MAX_TEXT_LENGTH,
+    MAX_TURN_PAUSE_MS,
     MIN_SPEED,
+    MIN_TURN_PAUSE_MS,
     TTSEngine,
     TTSGenerationError,
     TTSModelNotReadyError,
@@ -32,6 +37,25 @@ class GenerateRequest(BaseModel):
     voice: str = Field(default="af_heart", min_length=1, max_length=64)
     lang: str | None = Field(default=None, max_length=16)
     speed: float = Field(default=1.0, ge=MIN_SPEED, le=MAX_SPEED)
+
+
+class DialogueSegmentRequest(BaseModel):
+    speaker: str = Field(default="Speaker", min_length=1, max_length=64)
+    text: str = Field(..., min_length=1, max_length=MAX_TEXT_LENGTH)
+    voice: str = Field(..., min_length=1, max_length=64)
+    lang: str | None = Field(default=None, max_length=16)
+    speed: float = Field(default=1.0, ge=MIN_SPEED, le=MAX_SPEED)
+
+
+class GenerateDialogueRequest(BaseModel):
+    segments: list[DialogueSegmentRequest] = Field(
+        ..., min_length=1, max_length=MAX_DIALOGUE_SEGMENTS
+    )
+    pause_ms: int = Field(
+        default=DEFAULT_TURN_PAUSE_MS,
+        ge=MIN_TURN_PAUSE_MS,
+        le=MAX_TURN_PAUSE_MS,
+    )
 
 
 class GenerateResponse(BaseModel):
@@ -210,6 +234,63 @@ def create_app(
         saved = history_db.add_entry(
             entry_id=result.id,
             text=payload.text.strip(),
+            voice=result.voice,
+            lang=result.lang,
+            speed=result.speed,
+            filename=result.filename,
+            duration_seconds=result.duration_seconds,
+            sample_rate=result.sample_rate,
+            file_size_bytes=result.file_size_bytes,
+            generation_seconds=result.generation_seconds,
+            chunks_count=result.chunks_count,
+        )
+
+        return GenerateResponse(
+            id=saved.id,
+            text=saved.text,
+            filename=saved.filename,
+            audio_url=f"/api/audio/{saved.filename}",
+            voice=saved.voice,
+            lang=saved.lang,
+            speed=saved.speed,
+            duration_seconds=saved.duration_seconds,
+            sample_rate=saved.sample_rate,
+            file_size_bytes=saved.file_size_bytes,
+            generation_seconds=saved.generation_seconds,
+            chunks_count=saved.chunks_count,
+            created_at=saved.created_at,
+        )
+
+    @api.post("/api/generate-dialogue", response_model=GenerateResponse)
+    def generate_dialogue_audio(payload: GenerateDialogueRequest) -> GenerateResponse:
+        engine_segments = [
+            DialogueSegmentInput(
+                speaker=seg.speaker.strip(),
+                text=seg.text,
+                voice=seg.voice,
+                lang=seg.lang,
+                speed=seg.speed,
+            )
+            for seg in payload.segments
+        ]
+        try:
+            result = tts_engine.generate_dialogue_wav(
+                segments=engine_segments,
+                pause_ms=payload.pause_ms,
+            )
+        except TTSValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TTSModelNotReadyError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except TTSGenerationError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        formatted_script = "\n".join(
+            f"{seg.speaker.strip()}: {seg.text.strip()}" for seg in payload.segments
+        )
+        saved = history_db.add_entry(
+            entry_id=result.id,
+            text=formatted_script,
             voice=result.voice,
             lang=result.lang,
             speed=result.speed,

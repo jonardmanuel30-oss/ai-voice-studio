@@ -29,6 +29,10 @@ DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "generated_audio"
 MIN_SPEED = 0.5
 MAX_SPEED = 2.0
 MAX_TEXT_LENGTH = 25000
+MAX_DIALOGUE_SEGMENTS = 200
+MIN_TURN_PAUSE_MS = 0
+MAX_TURN_PAUSE_MS = 1500
+DEFAULT_TURN_PAUSE_MS = 320
 
 # Mapping from Kokoro voice prefix letter to espeak-ng language code and display label.
 # Japanese ('j') and Mandarin ('z') require specialized phonemizers beyond bundled espeak-ng,
@@ -107,6 +111,15 @@ class PreviewResult:
     duration_seconds: float
     sample_rate: int
     cached: bool
+
+
+@dataclass(frozen=True)
+class DialogueSegmentInput:
+    speaker: str
+    text: str
+    voice: str
+    lang: str | None = None
+    speed: float = 1.0
 
 
 class TTSEngine:
@@ -345,6 +358,126 @@ class TTSEngine:
             file_size_bytes=int(file_size),
             generation_seconds=round(gen_elapsed, 3),
             chunks_count=len(chunks),
+        )
+
+    def generate_dialogue_wav(
+        self,
+        segments: list[DialogueSegmentInput],
+        pause_ms: int = DEFAULT_TURN_PAUSE_MS,
+        max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS,
+    ) -> GenerationResult:
+        """Synthesize a multi-speaker dialogue script and combine turns into one WAV file."""
+        if not segments:
+            raise TTSValidationError("Dialogue script must contain at least one spoken line.")
+
+        if len(segments) > MAX_DIALOGUE_SEGMENTS:
+            raise TTSValidationError(
+                f"Dialogue has too many lines ({len(segments)}). "
+                f"Maximum allowed is {MAX_DIALOGUE_SEGMENTS}."
+            )
+
+        if not (MIN_TURN_PAUSE_MS <= pause_ms <= MAX_TURN_PAUSE_MS):
+            raise TTSValidationError(
+                f"Pause between speakers must be between {MIN_TURN_PAUSE_MS} and "
+                f"{MAX_TURN_PAUSE_MS} ms (got {pause_ms})."
+            )
+
+        validated_turns: list[tuple[list[str], VoiceInfo, str, float]] = []
+        total_chars = 0
+        unique_voices: list[str] = []
+        unique_langs: list[str] = []
+
+        for idx, segment in enumerate(segments, start=1):
+            speaker_label = (segment.speaker or f"Speaker {idx}").strip()
+            try:
+                cleaned_text, voice_info, resolved_lang, resolved_speed = (
+                    self.validate_request(
+                        text=segment.text,
+                        voice=segment.voice,
+                        lang=segment.lang,
+                        speed=segment.speed,
+                    )
+                )
+            except TTSValidationError as exc:
+                raise TTSValidationError(
+                    f"Line {idx} ({speaker_label}): {exc}"
+                ) from exc
+
+            total_chars += len(cleaned_text)
+            if total_chars > MAX_TEXT_LENGTH:
+                raise TTSValidationError(
+                    f"Combined dialogue text is too long (exceeds {MAX_TEXT_LENGTH} characters)."
+                )
+
+            chunks = split_text_into_chunks(cleaned_text, max_chars=max_chunk_chars)
+            if not chunks:
+                raise TTSValidationError(
+                    f"Line {idx} ({speaker_label}): Text must not be empty."
+                )
+
+            validated_turns.append((chunks, voice_info, resolved_lang, resolved_speed))
+            if voice_info.id not in unique_voices:
+                unique_voices.append(voice_info.id)
+            if resolved_lang not in unique_langs:
+                unique_langs.append(resolved_lang)
+
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        gen_id = uuid.uuid4().hex[:12]
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        filename = f"dialogue_{timestamp}_{gen_id}.wav"
+        file_path = self.output_dir / filename
+
+        start_time = time.perf_counter()
+        turn_audio_parts: list[np.ndarray] = []
+        sample_rate = 24000
+        total_chunks = 0
+
+        for chunks, voice_info, resolved_lang, resolved_speed in validated_turns:
+            turn_samples, sample_rate = self._synthesize_chunks(
+                chunks=chunks,
+                voice_id=voice_info.id,
+                lang=resolved_lang,
+                speed=resolved_speed,
+            )
+            turn_audio_parts.append(turn_samples)
+            total_chunks += len(chunks)
+
+        combined = concatenate_audio_segments(
+            segments=turn_audio_parts,
+            sample_rate=sample_rate,
+            pause_ms=pause_ms,
+        )
+        gen_elapsed = time.perf_counter() - start_time
+
+        if len(combined) == 0 or not np.all(np.isfinite(combined)):
+            raise TTSGenerationError("Combined dialogue audio is empty or invalid.")
+
+        sf.write(str(file_path), combined, sample_rate)
+        info = sf.info(str(file_path))
+        file_size = file_path.stat().st_size
+
+        if len(unique_voices) <= 3:
+            voice_summary = ", ".join(unique_voices)
+        else:
+            voice_summary = f"{', '.join(unique_voices[:2])} +{len(unique_voices) - 2} more"
+
+        lang_summary = unique_langs[0] if len(unique_langs) == 1 else "multi"
+        avg_speed = round(
+            sum(item[3] for item in validated_turns) / len(validated_turns), 2
+        )
+
+        return GenerationResult(
+            id=gen_id,
+            filename=filename,
+            file_path=file_path,
+            voice=voice_summary,
+            lang=lang_summary,
+            speed=avg_speed,
+            duration_seconds=round(float(info.duration), 3),
+            sample_rate=int(info.samplerate),
+            file_size_bytes=int(file_size),
+            generation_seconds=round(gen_elapsed, 3),
+            chunks_count=total_chunks,
         )
 
     def get_preview_path(self, voice_id: str) -> Path:

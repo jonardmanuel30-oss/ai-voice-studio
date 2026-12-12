@@ -205,3 +205,73 @@ def test_history_persists_across_app_restart_and_deletes_audio_file(
     assert client2.get(created["audio_url"]).status_code == 404
     assert client2.delete(f"/api/history/{created['id']}").status_code == 404
     assert client2.delete("/api/history/bad!!id").status_code == 400
+
+
+def test_generate_multi_speaker_dialogue_endpoint(
+    shared_engine: TTSEngine,
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "dialogue_history.db"
+    client = TestClient(
+        create_app(engine=shared_engine, db=HistoryDatabase(db_path=db_file))
+    )
+
+    # Validation checks
+    r_empty = client.post("/api/generate-dialogue", json={"segments": []})
+    assert r_empty.status_code == 422
+
+    r_bad_voice = client.post(
+        "/api/generate-dialogue",
+        json={
+            "segments": [
+                {"speaker": "Alice", "text": "Hi!", "voice": "af_heart"},
+                {"speaker": "Bob", "text": "Hello!", "voice": "not_a_real_voice"},
+            ]
+        },
+    )
+    assert r_bad_voice.status_code == 400
+    assert "Bob" in r_bad_voice.json()["detail"]
+
+    # Valid multi-speaker dialogue combining US and UK voices
+    resp = client.post(
+        "/api/generate-dialogue",
+        json={
+            "segments": [
+                {
+                    "speaker": "Alice",
+                    "text": "Welcome to our local studio!",
+                    "voice": "af_heart",
+                    "lang": "en-us",
+                    "speed": 1.0,
+                },
+                {
+                    "speaker": "George",
+                    "text": "Brilliant to be here today.",
+                    "voice": "bm_george",
+                    "lang": "en-gb",
+                    "speed": 1.0,
+                },
+            ],
+            "pause_ms": 300,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["filename"].startswith("dialogue_")
+    assert body["voice"] == "af_heart, bm_george"
+    assert body["lang"] == "multi"
+    assert body["chunks_count"] >= 2
+    assert body["duration_seconds"] > 2.0
+
+    # Audio stream decodes as valid WAV
+    audio_resp = client.get(body["audio_url"])
+    assert audio_resp.status_code == 200
+    samples, sample_rate = sf.read(io.BytesIO(audio_resp.content))
+    assert sample_rate == 24000
+    assert len(samples) > 0
+
+    # Saved cleanly in SQLite history
+    history = client.get("/api/history").json()["items"]
+    assert len(history) == 1
+    assert "Alice: Welcome to our local studio!" in history[0]["text"]
+    assert "George: Brilliant to be here today." in history[0]["text"]
