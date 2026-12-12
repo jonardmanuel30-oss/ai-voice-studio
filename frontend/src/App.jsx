@@ -8,7 +8,9 @@ import {
   generateSpeech,
   requestVoicePreview,
 } from "./api.js";
+import DialogueStudio from "./components/DialogueStudio.jsx";
 import HistoryPanel from "./components/HistoryPanel.jsx";
+import { readPlainTextFile } from "./utils/dialogue.js";
 import "./App.css";
 
 const DEFAULT_MAX_CHARS = 25000;
@@ -32,13 +34,20 @@ const SAMPLE_PROMPTS = [
   },
 ];
 
+const DEFAULT_DIALOGUE_SCRIPT =
+  "Alice: Welcome back to AI Voice Studio! Today we are testing multi-speaker narration.\n" +
+  "Michael: Thanks Alice. Every character gets their own local AI voice, right on this laptop.\n" +
+  "Alice: And all turns combine seamlessly into a single WAV track.";
+
 export default function App() {
+  const [studioMode, setStudioMode] = useState("single"); // single | dialogue
   const [backendStatus, setBackendStatus] = useState("checking"); // checking | ready | offline
   const [maxChars, setMaxChars] = useState(DEFAULT_MAX_CHARS);
   const [voices, setVoices] = useState([]);
   const [languages, setLanguages] = useState([]);
 
   const [text, setText] = useState(SAMPLE_PROMPTS[0].text);
+  const [dialogueScript, setDialogueScript] = useState(DEFAULT_DIALOGUE_SCRIPT);
   const [selectedLang, setSelectedLang] = useState("en-us");
   const [selectedVoice, setSelectedVoice] = useState("af_heart");
   const [speed, setSpeed] = useState(1.0);
@@ -52,6 +61,7 @@ export default function App() {
   const [isPreviewPlaying, setIsPreviewPlaying] = useState(false);
   const [previewStatusNote, setPreviewStatusNote] = useState("");
   const previewAudioRef = useRef(null);
+  const singleFileInputRef = useRef(null);
 
   const [currentClip, setCurrentClip] = useState(null);
   const [historyItems, setHistoryItems] = useState([]);
@@ -213,10 +223,33 @@ export default function App() {
     }
   };
 
+  const handleSingleImportTxt = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const { text: importedText, warning } = await readPlainTextFile(file, maxChars);
+      setText(importedText);
+      setErrorMessage(warning);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not read .txt file.");
+    }
+  };
+
   const handleReuseHistoryItem = (item) => {
     stopPreviewPlayback();
+    const isDialogueClip =
+      item.filename?.startsWith("dialogue_") || item.voice?.includes(",");
+
+    if (isDialogueClip) {
+      setStudioMode("dialogue");
+      setDialogueScript(item.text);
+      return;
+    }
+
+    setStudioMode("single");
     setText(item.text);
-    if (item.lang) {
+    if (item.lang && item.lang !== "multi") {
       setSelectedLang(item.lang);
     }
     if (item.voice && voices.some((v) => v.id === item.voice)) {
@@ -241,6 +274,16 @@ export default function App() {
     } finally {
       setDeletingHistoryId(null);
     }
+  };
+
+  const handleClipGenerated = (result) => {
+    const clip = {
+      ...result,
+      audio_exists: true,
+      downloadName: customFilename.trim(),
+    };
+    setCurrentClip(clip);
+    setHistoryItems((prev) => [clip, ...prev.filter((item) => item.id !== clip.id)]);
   };
 
   const trimmedText = text.trim();
@@ -272,14 +315,7 @@ export default function App() {
         lang: selectedLang,
         speed: Number(speed),
       });
-
-      const clip = {
-        ...result,
-        audio_exists: true,
-        downloadName: customFilename.trim(),
-      };
-      setCurrentClip(clip);
-      setHistoryItems((prev) => [clip, ...prev.filter((item) => item.id !== clip.id)]);
+      handleClipGenerated(result);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "Audio generation failed.");
     } finally {
@@ -325,6 +361,29 @@ export default function App() {
         </div>
       </header>
 
+      <nav className="mode-tabs" aria-label="Narration mode">
+        <button
+          type="button"
+          className={`mode-tab ${studioMode === "single" ? "active" : ""}`}
+          onClick={() => {
+            stopPreviewPlayback();
+            setStudioMode("single");
+          }}
+        >
+          Single Voice
+        </button>
+        <button
+          type="button"
+          className={`mode-tab ${studioMode === "dialogue" ? "active" : ""}`}
+          onClick={() => {
+            stopPreviewPlayback();
+            setStudioMode("dialogue");
+          }}
+        >
+          Multi-Speaker Dialogue
+        </button>
+      </nav>
+
       {errorMessage && (
         <div className="alert-banner" role="alert">
           <span>{errorMessage}</span>
@@ -339,189 +398,220 @@ export default function App() {
         </div>
       )}
 
-      <form className="studio-grid" onSubmit={handleGenerate}>
-        <section className="card" aria-label="Text script input">
-          <div className="card-header">
-            <h2 className="card-title">Script</h2>
-            {text.length > 0 && (
-              <button
-                type="button"
-                className="chip-btn"
-                onClick={() => setText("")}
-                disabled={isGenerating}
-              >
-                Clear
-              </button>
-            )}
-          </div>
-
-          <div className="sample-chips" aria-label="Sample scripts">
-            {SAMPLE_PROMPTS.map((sample) => (
-              <button
-                key={sample.label}
-                type="button"
-                className="chip-btn"
-                disabled={isGenerating}
-                onClick={() => setText(sample.text)}
-              >
-                Try: {sample.label}
-              </button>
-            ))}
-          </div>
-
-          <textarea
-            id="script-input"
-            className="script-textarea"
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            placeholder="Type or paste short or long text to convert into speech..."
-            disabled={isGenerating}
-          />
-
-          <div className="editor-footer">
-            <span>
-              {wordCount.toLocaleString()} {wordCount === 1 ? "word" : "words"}
-            </span>
-            {estimatedChunks > 1 && (
-              <span className="chunk-badge">
-                Long script · ~{estimatedChunks} chunks (auto-stitched)
-              </span>
-            )}
-            <span className={isOverLimit ? "over-limit" : ""}>
-              {charCount.toLocaleString()} / {maxChars.toLocaleString()} characters
-            </span>
-          </div>
-        </section>
-
-        <aside className="card" aria-label="Voice settings">
-          <div className="card-header">
-            <h2 className="card-title">Voice Settings</h2>
-          </div>
-
-          <div className="field-group">
-            <label className="field-label-row" htmlFor="language-select">
-              <span>Language</span>
-            </label>
-            <select
-              id="language-select"
-              className="field-control"
-              value={selectedLang}
-              onChange={(e) => handleLanguageChange(e.target.value)}
-              disabled={backendStatus !== "ready" || isGenerating}
-            >
-              {languages.map((lang) => (
-                <option key={lang.code} value={lang.code}>
-                  {lang.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="field-group">
-            <label className="field-label-row" htmlFor="voice-select">
-              <span>Voice</span>
-              <span>{filteredVoices.length} available</span>
-            </label>
-            <select
-              id="voice-select"
-              className="field-control"
-              value={selectedVoice}
-              onChange={(e) => handleVoiceChange(e.target.value)}
-              disabled={backendStatus !== "ready" || isGenerating}
-            >
-              {filteredVoices.map((voice) => (
-                <option key={voice.id} value={voice.id}>
-                  {voice.name} ({voice.gender}) — {voice.id}
-                </option>
-              ))}
-            </select>
-
-            <div className="voice-preview-row">
-              <button
-                type="button"
-                className="secondary-btn"
-                onClick={handlePreviewVoice}
-                disabled={backendStatus !== "ready" || isGenerating || isPreviewLoading}
-              >
-                {isPreviewLoading ? (
-                  <>
-                    <span className="spinner" aria-hidden="true" />
-                    Previewing...
-                  </>
-                ) : isPreviewPlaying ? (
-                  "Stop Preview"
-                ) : (
-                  "Preview Voice"
+      {studioMode === "single" ? (
+        <form className="studio-grid" onSubmit={handleGenerate}>
+          <section className="card" aria-label="Text script input">
+            <div className="card-header">
+              <h2 className="card-title">Script</h2>
+              <div className="header-actions">
+                <input
+                  ref={singleFileInputRef}
+                  type="file"
+                  accept=".txt,text/plain"
+                  className="hidden-file-input"
+                  onChange={handleSingleImportTxt}
+                />
+                <button
+                  type="button"
+                  className="chip-btn"
+                  onClick={() => singleFileInputRef.current?.click()}
+                  disabled={isGenerating}
+                >
+                  Import .txt
+                </button>
+                {text.length > 0 && (
+                  <button
+                    type="button"
+                    className="chip-btn"
+                    onClick={() => setText("")}
+                    disabled={isGenerating}
+                  >
+                    Clear
+                  </button>
                 )}
-              </button>
-              {previewStatusNote && (
-                <span className="preview-note">{previewStatusNote}</span>
+              </div>
+            </div>
+
+            <div className="sample-chips" aria-label="Sample scripts">
+              {SAMPLE_PROMPTS.map((sample) => (
+                <button
+                  key={sample.label}
+                  type="button"
+                  className="chip-btn"
+                  disabled={isGenerating}
+                  onClick={() => setText(sample.text)}
+                >
+                  Try: {sample.label}
+                </button>
+              ))}
+            </div>
+
+            <textarea
+              id="script-input"
+              className="script-textarea"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder="Type, paste, or import a .txt file to convert into speech..."
+              disabled={isGenerating}
+            />
+
+            <div className="editor-footer">
+              <span>
+                {wordCount.toLocaleString()} {wordCount === 1 ? "word" : "words"}
+              </span>
+              {estimatedChunks > 1 && (
+                <span className="chunk-badge">
+                  Long script · ~{estimatedChunks} chunks (auto-stitched)
+                </span>
+              )}
+              <span className={isOverLimit ? "over-limit" : ""}>
+                {charCount.toLocaleString()} / {maxChars.toLocaleString()} characters
+              </span>
+            </div>
+          </section>
+
+          <aside className="card" aria-label="Voice settings">
+            <div className="card-header">
+              <h2 className="card-title">Voice Settings</h2>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label-row" htmlFor="language-select">
+                <span>Language</span>
+              </label>
+              <select
+                id="language-select"
+                className="field-control"
+                value={selectedLang}
+                onChange={(e) => handleLanguageChange(e.target.value)}
+                disabled={backendStatus !== "ready" || isGenerating}
+              >
+                {languages.map((lang) => (
+                  <option key={lang.code} value={lang.code}>
+                    {lang.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label-row" htmlFor="voice-select">
+                <span>Voice</span>
+                <span>{filteredVoices.length} available</span>
+              </label>
+              <select
+                id="voice-select"
+                className="field-control"
+                value={selectedVoice}
+                onChange={(e) => handleVoiceChange(e.target.value)}
+                disabled={backendStatus !== "ready" || isGenerating}
+              >
+                {filteredVoices.map((voice) => (
+                  <option key={voice.id} value={voice.id}>
+                    {voice.name} ({voice.gender}) — {voice.id}
+                  </option>
+                ))}
+              </select>
+
+              <div className="voice-preview-row">
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={handlePreviewVoice}
+                  disabled={backendStatus !== "ready" || isGenerating || isPreviewLoading}
+                >
+                  {isPreviewLoading ? (
+                    <>
+                      <span className="spinner" aria-hidden="true" />
+                      Previewing...
+                    </>
+                  ) : isPreviewPlaying ? (
+                    "Stop Preview"
+                  ) : (
+                    "Preview Voice"
+                  )}
+                </button>
+                {previewStatusNote && (
+                  <span className="preview-note">{previewStatusNote}</span>
+                )}
+              </div>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label-row" htmlFor="speed-slider">
+                <span>Speech Speed</span>
+                <span className="speed-value">{speed.toFixed(2)}x</span>
+              </label>
+              <input
+                id="speed-slider"
+                className="range-slider"
+                type="range"
+                min="0.5"
+                max="2.0"
+                step="0.05"
+                value={speed}
+                onChange={(e) => setSpeed(parseFloat(e.target.value))}
+                disabled={isGenerating}
+              />
+              {speed !== 1.0 && (
+                <button
+                  type="button"
+                  className="chip-btn"
+                  style={{ alignSelf: "flex-start" }}
+                  onClick={() => setSpeed(1.0)}
+                  disabled={isGenerating}
+                >
+                  Reset to 1.00x
+                </button>
               )}
             </div>
-          </div>
 
-          <div className="field-group">
-            <label className="field-label-row" htmlFor="speed-slider">
-              <span>Speech Speed</span>
-              <span className="speed-value">{speed.toFixed(2)}x</span>
-            </label>
-            <input
-              id="speed-slider"
-              className="range-slider"
-              type="range"
-              min="0.5"
-              max="2.0"
-              step="0.05"
-              value={speed}
-              onChange={(e) => setSpeed(parseFloat(e.target.value))}
-              disabled={isGenerating}
-            />
-            {speed !== 1.0 && (
-              <button
-                type="button"
-                className="chip-btn"
-                style={{ alignSelf: "flex-start" }}
-                onClick={() => setSpeed(1.0)}
+            <div className="field-group">
+              <label className="field-label-row" htmlFor="filename-input">
+                <span>Download Filename (optional)</span>
+              </label>
+              <input
+                id="filename-input"
+                className="field-control"
+                type="text"
+                value={customFilename}
+                onChange={(e) => setCustomFilename(e.target.value)}
+                placeholder="e.g. welcome_intro"
                 disabled={isGenerating}
-              >
-                Reset to 1.00x
-              </button>
-            )}
-          </div>
+              />
+            </div>
 
-          <div className="field-group">
-            <label className="field-label-row" htmlFor="filename-input">
-              <span>Download Filename (optional)</span>
-            </label>
-            <input
-              id="filename-input"
-              className="field-control"
-              type="text"
-              value={customFilename}
-              onChange={(e) => setCustomFilename(e.target.value)}
-              placeholder="e.g. welcome_intro"
-              disabled={isGenerating}
-            />
-          </div>
-
-          <button
-            type="submit"
-            className="primary-btn"
-            disabled={
-              backendStatus !== "ready" || isGenerating || !trimmedText || isOverLimit
-            }
-          >
-            {isGenerating ? (
-              <>
-                <span className="spinner" aria-hidden="true" />
-                Generating on CPU... ({elapsedSeconds.toFixed(1)}s)
-              </>
-            ) : (
-              `Generate Speech${selectedVoiceObj ? ` · ${selectedVoiceObj.name}` : ""}`
-            )}
-          </button>
-        </aside>
-      </form>
+            <button
+              type="submit"
+              className="primary-btn"
+              disabled={
+                backendStatus !== "ready" || isGenerating || !trimmedText || isOverLimit
+              }
+            >
+              {isGenerating ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  Generating on CPU... ({elapsedSeconds.toFixed(1)}s)
+                </>
+              ) : (
+                `Generate Speech${selectedVoiceObj ? ` · ${selectedVoiceObj.name}` : ""}`
+              )}
+            </button>
+          </aside>
+        </form>
+      ) : (
+        <DialogueStudio
+          backendReady={backendStatus === "ready"}
+          voices={voices}
+          maxChars={maxChars}
+          script={dialogueScript}
+          onScriptChange={setDialogueScript}
+          customFilename={customFilename}
+          onCustomFilenameChange={setCustomFilename}
+          onGenerated={handleClipGenerated}
+          onError={setErrorMessage}
+        />
+      )}
 
       {currentClip && (
         <section className="card player-card" aria-label="Generated audio player">
@@ -556,7 +646,7 @@ export default function App() {
               Duration: {Number(currentClip.duration_seconds).toFixed(2)}s
             </span>
             {currentClip.chunks_count > 1 && (
-              <span className="meta-pill">Chunks: {currentClip.chunks_count}</span>
+              <span className="meta-pill">Segments: {currentClip.chunks_count}</span>
             )}
             <span className="meta-pill">{currentClip.sample_rate} Hz WAV</span>
             <span className="meta-pill">

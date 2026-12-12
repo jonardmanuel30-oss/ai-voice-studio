@@ -75,6 +75,33 @@ export async function generateSpeech({ text, voice, lang, speed }) {
   return response.json();
 }
 
+export async function generateDialogue({ segments, pauseMs = 320 }) {
+  let response;
+  try {
+    response = await fetch("/api/generate-dialogue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        segments,
+        pause_ms: pauseMs,
+      }),
+    });
+  } catch {
+    throw new Error(
+      "Lost connection to the local backend. Check that Uvicorn is still running."
+    );
+  }
+  if (!response.ok) {
+    throw new Error(
+      await parseErrorMessage(
+        response,
+        `Multi-speaker generation failed (${response.status}).`
+      )
+    );
+  }
+  return response.json();
+}
+
 export async function requestVoicePreview(voiceId) {
   let response;
   try {
