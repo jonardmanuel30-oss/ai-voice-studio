@@ -111,3 +111,50 @@ def test_prune_oldest_keeps_newest_and_returns_pruned(tmp_path: Path) -> None:
     # max_items=0 disables pruning
     assert db.prune_oldest(max_items=0) == []
     assert len(db.list_entries()) == 2
+
+
+def test_users_upsert_and_per_user_history_isolation(tmp_path: Path) -> None:
+    db = HistoryDatabase(db_path=tmp_path / "multiuser.db")
+
+    alice = db.upsert_user("Alice@Gmail.com", "Alice")
+    assert alice.email == "alice@gmail.com"
+    assert alice.plan == "free"
+
+    bob = db.upsert_user("bob@gmail.com", "Bob")
+    assert bob.email == "bob@gmail.com"
+
+    db.add_entry(
+        entry_id="a1",
+        owner_email="alice@gmail.com",
+        text="Alice private note",
+        voice="af_heart",
+        lang="en-us",
+        speed=1.0,
+        filename="tts_a1.wav",
+        duration_seconds=1.5,
+        sample_rate=24000,
+        file_size_bytes=72000,
+        generation_seconds=0.8,
+    )
+    db.add_entry(
+        entry_id="b1",
+        owner_email="bob@gmail.com",
+        text="Bob private note",
+        voice="am_michael",
+        lang="en-us",
+        speed=1.0,
+        filename="tts_b1.wav",
+        duration_seconds=1.5,
+        sample_rate=24000,
+        file_size_bytes=72000,
+        generation_seconds=0.8,
+    )
+
+    assert [e.id for e in db.list_entries(owner_email="alice@gmail.com")] == ["a1"]
+    assert [e.id for e in db.list_entries(owner_email="bob@gmail.com")] == ["b1"]
+    # Bob cannot delete Alice's clip
+    assert db.delete_entry("a1", owner_email="bob@gmail.com") is None
+    assert db.get_entry("a1", owner_email="alice@gmail.com") is not None
+    # Filename lookup exposes owner cleanly
+    found = db.get_entry_by_filename("tts_a1.wav")
+    assert found is not None and found.owner_email == "alice@gmail.com"

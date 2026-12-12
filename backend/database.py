@@ -1,4 +1,4 @@
-"""SQLite persistence layer for AI Voice Studio generation history."""
+"""SQLite persistence layer for AI Voice Studio users and per-user generation history."""
 
 from __future__ import annotations
 
@@ -14,8 +14,18 @@ DEFAULT_DB_PATH = get_db_path()
 
 
 @dataclass(frozen=True)
+class UserRecord:
+    email: str
+    name: str
+    plan: str
+    created_at: str
+    last_login_at: str
+
+
+@dataclass(frozen=True)
 class HistoryEntry:
     id: str
+    owner_email: str
     text: str
     voice: str
     lang: str
@@ -30,7 +40,7 @@ class HistoryEntry:
 
 
 class HistoryDatabase:
-    """Thread-safe local SQLite store for generated audio history."""
+    """Thread-safe SQLite store for user accounts and per-user generated audio history."""
 
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = Path(db_path) if db_path is not None else get_db_path()
@@ -44,12 +54,24 @@ class HistoryDatabase:
         return conn
 
     def initialize(self) -> None:
-        """Create the generations table if it does not exist yet."""
+        """Create tables and safely migrate older schemas without losing data."""
         with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    email TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    plan TEXT NOT NULL DEFAULT 'free',
+                    created_at TEXT NOT NULL,
+                    last_login_at TEXT NOT NULL
+                )
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS generations (
                     id TEXT PRIMARY KEY,
+                    owner_email TEXT NOT NULL DEFAULT '',
                     text TEXT NOT NULL,
                     voice TEXT NOT NULL,
                     lang TEXT NOT NULL,
@@ -64,17 +86,50 @@ class HistoryDatabase:
                 )
                 """
             )
+            # Safe migration for pre-multi-user databases
+            columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(generations)").fetchall()
+            }
+            if "owner_email" not in columns:
+                conn.execute(
+                    "ALTER TABLE generations ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''"
+                )
+
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_generations_created_at
                 ON generations (created_at DESC)
                 """
             )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_generations_owner_created
+                ON generations (owner_email, created_at DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_generations_filename
+                ON generations (filename)
+                """
+            )
+
+    @staticmethod
+    def _row_to_user(row: sqlite3.Row) -> UserRecord:
+        return UserRecord(
+            email=str(row["email"]),
+            name=str(row["name"]),
+            plan=str(row["plan"]),
+            created_at=str(row["created_at"]),
+            last_login_at=str(row["last_login_at"]),
+        )
 
     @staticmethod
     def _row_to_entry(row: sqlite3.Row) -> HistoryEntry:
         return HistoryEntry(
             id=str(row["id"]),
+            owner_email=str(row["owner_email"]),
             text=str(row["text"]),
             voice=str(row["voice"]),
             lang=str(row["lang"]),
@@ -87,6 +142,49 @@ class HistoryDatabase:
             chunks_count=int(row["chunks_count"]),
             created_at=str(row["created_at"]),
         )
+
+    def upsert_user(self, email: str, name: str, default_plan: str = "free") -> UserRecord:
+        """Create a user on first sign-in or update their name and last_login_at."""
+        normalized_email = email.strip().lower()
+        clean_name = name.strip() or normalized_email.split("@")[0]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM users WHERE email = ?",
+                (normalized_email,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO users (email, name, plan, created_at, last_login_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (normalized_email, clean_name, default_plan, now_iso, now_iso),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET name = ?, last_login_at = ?
+                    WHERE email = ?
+                    """,
+                    (clean_name, now_iso, normalized_email),
+                )
+            row = conn.execute(
+                "SELECT * FROM users WHERE email = ?",
+                (normalized_email,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_user(row)
+
+    def get_user(self, email: str) -> UserRecord | None:
+        normalized_email = email.strip().lower()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE email = ?",
+                (normalized_email,),
+            ).fetchone()
+        return self._row_to_user(row) if row is not None else None
 
     def add_entry(
         self,
@@ -102,21 +200,24 @@ class HistoryDatabase:
         file_size_bytes: int,
         generation_seconds: float,
         chunks_count: int = 1,
+        owner_email: str = "",
         created_at: str | None = None,
     ) -> HistoryEntry:
+        normalized_owner = owner_email.strip().lower()
         timestamp = created_at or datetime.now(timezone.utc).isoformat()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO generations (
-                    id, text, voice, lang, speed, filename,
+                    id, owner_email, text, voice, lang, speed, filename,
                     duration_seconds, sample_rate, file_size_bytes,
                     generation_seconds, chunks_count, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry_id,
+                    normalized_owner,
                     text,
                     voice,
                     lang,
@@ -132,6 +233,7 @@ class HistoryDatabase:
             )
         return HistoryEntry(
             id=entry_id,
+            owner_email=normalized_owner,
             text=text,
             voice=voice,
             lang=lang,
@@ -145,52 +247,117 @@ class HistoryDatabase:
             created_at=timestamp,
         )
 
-    def list_entries(self, limit: int = 100) -> list[HistoryEntry]:
+    def list_entries(
+        self,
+        limit: int = 100,
+        owner_email: str | None = None,
+    ) -> list[HistoryEntry]:
         safe_limit = max(1, min(int(limit), 500))
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM generations
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT ?
-                """,
-                (safe_limit,),
-            ).fetchall()
+            if owner_email is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM generations
+                    WHERE owner_email = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (owner_email.strip().lower(), safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM generations
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
         return [self._row_to_entry(row) for row in rows]
 
-    def get_entry(self, entry_id: str) -> HistoryEntry | None:
+    def get_entry(
+        self,
+        entry_id: str,
+        owner_email: str | None = None,
+    ) -> HistoryEntry | None:
+        with self._lock, self._connect() as conn:
+            if owner_email is not None:
+                row = conn.execute(
+                    "SELECT * FROM generations WHERE id = ? AND owner_email = ?",
+                    (entry_id, owner_email.strip().lower()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM generations WHERE id = ?",
+                    (entry_id,),
+                ).fetchone()
+        return self._row_to_entry(row) if row is not None else None
+
+    def get_entry_by_filename(self, filename: str) -> HistoryEntry | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM generations WHERE id = ?",
-                (entry_id,),
+                "SELECT * FROM generations WHERE filename = ? LIMIT 1",
+                (filename,),
             ).fetchone()
         return self._row_to_entry(row) if row is not None else None
 
-    def delete_entry(self, entry_id: str) -> HistoryEntry | None:
-        """Delete a generation row by ID and return the deleted entry (or None)."""
+    def delete_entry(
+        self,
+        entry_id: str,
+        owner_email: str | None = None,
+    ) -> HistoryEntry | None:
+        """Delete a generation row by ID (scoped to owner_email when provided)."""
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM generations WHERE id = ?",
-                (entry_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            conn.execute("DELETE FROM generations WHERE id = ?", (entry_id,))
+            if owner_email is not None:
+                normalized_owner = owner_email.strip().lower()
+                row = conn.execute(
+                    "SELECT * FROM generations WHERE id = ? AND owner_email = ?",
+                    (entry_id, normalized_owner),
+                ).fetchone()
+                if row is None:
+                    return None
+                conn.execute(
+                    "DELETE FROM generations WHERE id = ? AND owner_email = ?",
+                    (entry_id, normalized_owner),
+                )
+            else:
+                row = conn.execute(
+                    "SELECT * FROM generations WHERE id = ?",
+                    (entry_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                conn.execute("DELETE FROM generations WHERE id = ?", (entry_id,))
         return self._row_to_entry(row)
 
-    def prune_oldest(self, max_items: int) -> list[HistoryEntry]:
+    def prune_oldest(
+        self,
+        max_items: int,
+        owner_email: str | None = None,
+    ) -> list[HistoryEntry]:
         """Keep at most max_items newest entries; delete and return any pruned entries."""
         if max_items <= 0:
             return []
         with self._lock, self._connect() as conn:
-            stale_rows = conn.execute(
-                """
-                SELECT * FROM generations
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT -1 OFFSET ?
-                """,
-                (int(max_items),),
-            ).fetchall()
+            if owner_email is not None:
+                stale_rows = conn.execute(
+                    """
+                    SELECT * FROM generations
+                    WHERE owner_email = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT -1 OFFSET ?
+                    """,
+                    (owner_email.strip().lower(), int(max_items)),
+                ).fetchall()
+            else:
+                stale_rows = conn.execute(
+                    """
+                    SELECT * FROM generations
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT -1 OFFSET ?
+                    """,
+                    (int(max_items),),
+                ).fetchall()
             if not stale_rows:
                 return []
             stale_ids = [(str(row["id"]),) for row in stale_rows]

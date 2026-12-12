@@ -178,6 +178,7 @@ def test_google_sign_in_with_gmail_allowlist(tmp_path: Path) -> None:
         "email": "owner@gmail.com",
         "name": "Studio Owner",
         "method": "google",
+        "plan": "free",
     }
 
     assert client.get("/api/history").status_code == 200
@@ -188,24 +189,63 @@ def test_google_sign_in_with_gmail_allowlist(tmp_path: Path) -> None:
     assert client.get("/api/history").status_code == 401
 
 
-def test_google_sign_in_fails_closed_without_allowed_emails(tmp_path: Path) -> None:
+def test_open_google_sign_in_and_multi_user_isolation(tmp_path: Path) -> None:
     def fake_verifier(credential: str, client_id: str) -> dict[str, object]:
-        return {
-            "iss": "accounts.google.com",
-            "email": "anyone@gmail.com",
-            "email_verified": True,
-            "name": "Anyone",
-        }
+        if credential == "alice-token-123":
+            return {
+                "iss": "accounts.google.com",
+                "email": "alice@gmail.com",
+                "email_verified": True,
+                "name": "Alice",
+            }
+        if credential == "bob-token-456":
+            return {
+                "iss": "accounts.google.com",
+                "email": "bob@gmail.com",
+                "email_verified": True,
+                "name": "Bob",
+            }
+        raise ValueError("Invalid token")
 
     engine = TTSEngine(output_dir=tmp_path / "audio")
     db = HistoryDatabase(db_path=tmp_path / "history.db")
+    # Open Gmail sign-in: allowed_emails empty allows any verified Gmail user
     auth = AuthManager(
         google_client_id="fake-client-id.apps.googleusercontent.com",
         allowed_emails=set(),
         google_verifier=fake_verifier,
     )
-    client = TestClient(create_app(engine=engine, db=db, auth=auth))
+    app = create_app(engine=engine, db=db, auth=auth)
 
-    r = client.post("/api/auth/google", json={"credential": "some-valid-token"})
-    assert r.status_code == 403
-    assert "ALLOWED_EMAILS" in r.json()["detail"]
+    alice_client = TestClient(app)
+    bob_client = TestClient(app)
+
+    # Both Alice and Bob can sign in freely with Gmail
+    assert (
+        alice_client.post("/api/auth/google", json={"credential": "alice-token-123"}).status_code
+        == 200
+    )
+    assert (
+        bob_client.post("/api/auth/google", json={"credential": "bob-token-456"}).status_code
+        == 200
+    )
+
+    # Alice generates a private clip
+    gen = alice_client.post(
+        "/api/generate",
+        json={"text": "Alice private script.", "voice": "af_heart"},
+    )
+    assert gen.status_code == 200
+    alice_clip = gen.json()
+
+    # Alice sees and can play her own clip
+    assert len(alice_client.get("/api/history").json()["items"]) == 1
+    assert alice_client.get(alice_clip["audio_url"]).status_code == 200
+
+    # Bob CANNOT see, play, or delete Alice's clip
+    assert bob_client.get("/api/history").json()["items"] == []
+    assert bob_client.get(alice_clip["audio_url"]).status_code == 404
+    assert bob_client.delete(f"/api/history/{alice_clip['id']}").status_code == 404
+
+    # Alice's clip is still intact
+    assert alice_client.get(alice_clip["audio_url"]).status_code == 200

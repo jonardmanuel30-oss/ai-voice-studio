@@ -197,12 +197,13 @@ class AuthManager:
         if not email:
             raise AuthInvalidCredentialError("Google account did not include an email address.")
 
-        if not self._allowed_emails:
-            raise AuthForbiddenError(
-                "Access denied: ALLOWED_EMAILS is not configured on the server yet."
-            )
-
-        if "*" not in self._allowed_emails and email not in self._allowed_emails:
+        # Open Gmail sign-in by default when ALLOWED_EMAILS is unset or '*'.
+        # If specific emails are configured in ALLOWED_EMAILS, enforce that allowlist.
+        if (
+            self._allowed_emails
+            and "*" not in self._allowed_emails
+            and email not in self._allowed_emails
+        ):
             raise AuthForbiddenError(
                 f"Access denied: {email} is not authorized to use this private studio."
             )

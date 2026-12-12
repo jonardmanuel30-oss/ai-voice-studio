@@ -120,6 +120,7 @@ class AuthUserResponse(BaseModel):
     email: str | None = None
     name: str | None = None
     method: str
+    plan: str = "free"
 
 
 class AuthStatusResponse(BaseModel):
@@ -218,15 +219,17 @@ def create_app(
         allow_headers=["*"],
     )
 
-    def require_auth(request: Request) -> None:
+    def require_auth(request: Request) -> SessionUser:
         if not auth_manager.enabled:
-            return
+            return SessionUser(method="none")
         token = request.cookies.get(SESSION_COOKIE_NAME)
-        if not auth_manager.verify_session_token(token):
+        user = auth_manager.parse_session_token(token)
+        if user is None:
             raise HTTPException(
                 status_code=401,
-                detail="Authentication required. Please unlock AI Voice Studio.",
+                detail="Authentication required. Please sign in to AI Voice Studio.",
             )
+        return user
 
     def _delete_audio_file_if_present(filename: str) -> bool:
         if not SAFE_WAV_FILENAME_RE.match(filename) or ".." in filename:
@@ -260,11 +263,19 @@ def create_app(
         authenticated: bool,
         user: SessionUser | None = None,
     ) -> AuthStatusResponse:
-        user_payload = (
-            AuthUserResponse(email=user.email, name=user.name, method=user.method)
-            if authenticated and user is not None and user.method != "none"
-            else None
-        )
+        user_payload = None
+        if authenticated and user is not None and user.method != "none":
+            plan = "free"
+            if user.email:
+                db_user = history_db.get_user(user.email)
+                if db_user is not None:
+                    plan = db_user.plan
+            user_payload = AuthUserResponse(
+                email=user.email,
+                name=user.name,
+                method=user.method,
+                plan=plan,
+            )
         return AuthStatusResponse(
             auth_enabled=auth_manager.enabled,
             authenticated=authenticated,
@@ -324,6 +335,8 @@ def create_app(
             raise HTTPException(status_code=401, detail=str(exc)) from exc
 
         auth_manager.clear_attempts(client_key)
+        if user.email:
+            history_db.upsert_user(user.email, user.name or user.email)
         _set_session_cookie(request, response, user)
         return _build_auth_status(authenticated=True, user=user)
 
@@ -424,9 +437,11 @@ def create_app(
     @api.post(
         "/api/generate",
         response_model=GenerateResponse,
-        dependencies=[Depends(require_auth)],
     )
-    def generate_audio(payload: GenerateRequest) -> GenerateResponse:
+    def generate_audio(
+        payload: GenerateRequest,
+        current_user: SessionUser = Depends(require_auth),
+    ) -> GenerateResponse:
         try:
             result = tts_engine.generate_wav(
                 text=payload.text,
@@ -443,6 +458,7 @@ def create_app(
 
         saved = history_db.add_entry(
             entry_id=result.id,
+            owner_email=current_user.email or "",
             text=payload.text.strip(),
             voice=result.voice,
             lang=result.lang,
@@ -475,9 +491,11 @@ def create_app(
     @api.post(
         "/api/generate-dialogue",
         response_model=GenerateResponse,
-        dependencies=[Depends(require_auth)],
     )
-    def generate_dialogue_audio(payload: GenerateDialogueRequest) -> GenerateResponse:
+    def generate_dialogue_audio(
+        payload: GenerateDialogueRequest,
+        current_user: SessionUser = Depends(require_auth),
+    ) -> GenerateResponse:
         engine_segments = [
             DialogueSegmentInput(
                 speaker=seg.speaker.strip(),
@@ -505,6 +523,7 @@ def create_app(
         )
         saved = history_db.add_entry(
             entry_id=result.id,
+            owner_email=current_user.email or "",
             text=formatted_script,
             voice=result.voice,
             lang=result.lang,
@@ -537,10 +556,13 @@ def create_app(
     @api.get(
         "/api/history",
         response_model=HistoryListResponse,
-        dependencies=[Depends(require_auth)],
     )
-    def get_history(limit: int = Query(default=100, ge=1, le=500)) -> HistoryListResponse:
-        entries = history_db.list_entries(limit=limit)
+    def get_history(
+        limit: int = Query(default=100, ge=1, le=500),
+        current_user: SessionUser = Depends(require_auth),
+    ) -> HistoryListResponse:
+        owner_filter = current_user.email if current_user.email else None
+        entries = history_db.list_entries(limit=limit, owner_email=owner_filter)
         output_root = tts_engine.output_dir.resolve()
         return HistoryListResponse(
             items=[_entry_to_response(entry, output_root) for entry in entries]
@@ -549,13 +571,16 @@ def create_app(
     @api.delete(
         "/api/history/{generation_id}",
         response_model=DeleteHistoryResponse,
-        dependencies=[Depends(require_auth)],
     )
-    def delete_history_entry(generation_id: str) -> DeleteHistoryResponse:
+    def delete_history_entry(
+        generation_id: str,
+        current_user: SessionUser = Depends(require_auth),
+    ) -> DeleteHistoryResponse:
         if not SAFE_ENTRY_ID_RE.match(generation_id):
             raise HTTPException(status_code=400, detail="Invalid history ID.")
 
-        deleted_entry = history_db.delete_entry(generation_id)
+        owner_filter = current_user.email if current_user.email else None
+        deleted_entry = history_db.delete_entry(generation_id, owner_email=owner_filter)
         if deleted_entry is None:
             raise HTTPException(status_code=404, detail="History entry not found.")
 
@@ -567,14 +592,24 @@ def create_app(
             file_deleted=file_deleted,
         )
 
-    @api.get("/api/audio/{filename}", dependencies=[Depends(require_auth)])
+    @api.get("/api/audio/{filename}")
     def get_audio(
         filename: str,
         download: bool = Query(default=False),
         name: str | None = Query(default=None),
+        current_user: SessionUser = Depends(require_auth),
     ) -> FileResponse:
         if not SAFE_WAV_FILENAME_RE.match(filename) or ".." in filename:
             raise HTTPException(status_code=400, detail="Invalid audio filename.")
+
+        if current_user.email:
+            record = history_db.get_entry_by_filename(filename)
+            if (
+                record is not None
+                and record.owner_email
+                and record.owner_email != current_user.email
+            ):
+                raise HTTPException(status_code=404, detail="Audio file not found.")
 
         output_root = tts_engine.output_dir.resolve()
         candidate = (output_root / filename).resolve()
