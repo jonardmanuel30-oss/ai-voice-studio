@@ -61,6 +61,7 @@ def test_generate_and_fetch_wav_audio(api_client: TestClient) -> None:
     assert body["sample_rate"] == 24000
     assert body["duration_seconds"] > 0.5
     assert body["file_size_bytes"] > 1000
+    assert body["chunks_count"] == 1
 
     # Fetch playable WAV bytes
     audio_resp = api_client.get(body["audio_url"])
@@ -106,3 +107,35 @@ def test_audio_endpoint_rejects_invalid_and_missing_files(api_client: TestClient
 
     r_missing = api_client.get("/api/audio/does_not_exist.wav")
     assert r_missing.status_code == 404
+
+
+def test_voice_preview_endpoint_and_caching(api_client: TestClient) -> None:
+    # Invalid voice ID rejected cleanly
+    r_bad = api_client.post("/api/voices/BAD!!/preview")
+    assert r_bad.status_code == 400
+
+    # Unknown voice rejected cleanly
+    r_unknown = api_client.post("/api/voices/af_doesnotexist/preview")
+    assert r_unknown.status_code == 400
+
+    # First preview generates and saves
+    r_first = api_client.post("/api/voices/bf_emma/preview")
+    assert r_first.status_code == 200
+    body_first = r_first.json()
+    assert body_first["voice"] == "bf_emma"
+    assert body_first["lang"] == "en-gb"
+    assert body_first["cached"] is False
+    assert body_first["audio_url"] == "/api/voices/bf_emma/preview/audio"
+
+    # Second preview returns cached=True immediately
+    r_second = api_client.post("/api/voices/bf_emma/preview")
+    assert r_second.status_code == 200
+    assert r_second.json()["cached"] is True
+
+    # Audio endpoint streams valid WAV bytes
+    audio_resp = api_client.get(body_first["audio_url"])
+    assert audio_resp.status_code == 200
+    assert audio_resp.headers["content-type"].startswith("audio/wav")
+    samples, sample_rate = sf.read(io.BytesIO(audio_resp.content))
+    assert sample_rate == 24000
+    assert len(samples) > 0

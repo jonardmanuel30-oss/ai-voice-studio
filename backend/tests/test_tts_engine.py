@@ -89,3 +89,33 @@ def test_generate_wav_produces_valid_audio(shared_engine: TTSEngine) -> None:
     assert info.samplerate == 24000
     assert info.channels == 1
     assert info.duration > 0.5
+    assert result.chunks_count == 1
+
+
+def test_generate_wav_chunks_long_text(shared_engine: TTSEngine) -> None:
+    long_text = (
+        "This is the first paragraph of our longer narration test. "
+        "It checks that AI Voice Studio splits scripts cleanly.\n\n"
+        "This is the second paragraph. It should become a second chunk and stitch smoothly."
+    )
+    result = shared_engine.generate_wav(
+        text=long_text,
+        voice="af_heart",
+        speed=1.0,
+        max_chunk_chars=90,
+    )
+
+    assert result.file_path.is_file()
+    assert result.chunks_count >= 2
+    assert result.duration_seconds > 2.0
+
+
+def test_voice_preview_caches_on_second_call(shared_engine: TTSEngine) -> None:
+    first = shared_engine.get_or_create_voice_preview("am_michael")
+    assert first.cached is False
+    assert first.file_path.is_file()
+    assert first.duration_seconds > 0.5
+
+    second = shared_engine.get_or_create_voice_preview("am_michael")
+    assert second.cached is True
+    assert second.file_path == first.file_path

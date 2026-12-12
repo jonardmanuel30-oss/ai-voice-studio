@@ -13,6 +13,13 @@ import numpy as np
 import soundfile as sf
 from kokoro_onnx import Kokoro
 
+from audio_processor import (
+    DEFAULT_MAX_CHUNK_CHARS,
+    DEFAULT_PAUSE_MS,
+    concatenate_audio_segments,
+    split_text_into_chunks,
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = PROJECT_ROOT / "models" / "kokoro"
 DEFAULT_MODEL_PATH = MODELS_DIR / "kokoro-v1.0.onnx"
@@ -21,7 +28,7 @@ DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "generated_audio"
 
 MIN_SPEED = 0.5
 MAX_SPEED = 2.0
-MAX_TEXT_LENGTH = 5000
+MAX_TEXT_LENGTH = 25000
 
 # Mapping from Kokoro voice prefix letter to espeak-ng language code and display label.
 # Japanese ('j') and Mandarin ('z') require specialized phonemizers beyond bundled espeak-ng,
@@ -38,6 +45,16 @@ LANGUAGE_PREFIX_MAP: dict[str, tuple[str, str]] = {
 
 SUPPORTED_LANGUAGES: dict[str, str] = {
     code: label for code, label in LANGUAGE_PREFIX_MAP.values()
+}
+
+PREVIEW_TEXT_BY_LANG: dict[str, str] = {
+    "en-us": "Hello! This is a quick preview of my voice in AI Voice Studio.",
+    "en-gb": "Hello! This is a quick preview of my voice in AI Voice Studio.",
+    "es": "Hola! Esta es una breve prueba de mi voz en AI Voice Studio.",
+    "fr-fr": "Bonjour! Voici un court apercu de ma voix dans AI Voice Studio.",
+    "hi": "Namaste! Yeh AI Voice Studio mein meri aawaz ka chhota preview hai.",
+    "it": "Ciao! Questa e una breve anteprima della mia voce in AI Voice Studio.",
+    "pt-br": "Ola! Esta e uma pequena previa da minha voz no AI Voice Studio.",
 }
 
 
@@ -78,6 +95,18 @@ class GenerationResult:
     sample_rate: int
     file_size_bytes: int
     generation_seconds: float
+    chunks_count: int
+
+
+@dataclass(frozen=True)
+class PreviewResult:
+    voice: str
+    lang: str
+    filename: str
+    file_path: Path
+    duration_seconds: float
+    sample_rate: int
+    cached: bool
 
 
 class TTSEngine:
@@ -92,6 +121,7 @@ class TTSEngine:
         self.model_path = Path(model_path)
         self.voices_path = Path(voices_path)
         self.output_dir = Path(output_dir)
+        self.previews_dir = self.output_dir / "previews"
         self._kokoro: Kokoro | None = None
         self._lock = threading.Lock()
         self._voices_cache: list[VoiceInfo] | None = None
@@ -140,7 +170,13 @@ class TTSEngine:
         if lang_entry is None:
             return None
 
-        gender = "female" if gender_letter == "f" else "male" if gender_letter == "m" else "other"
+        gender = (
+            "female"
+            if gender_letter == "f"
+            else "male"
+            if gender_letter == "m"
+            else "other"
+        )
         lang_code, lang_label = lang_entry
         display_name = raw_name.replace("_", " ").title()
 
@@ -166,6 +202,14 @@ class TTSEngine:
 
         self._voices_cache = voices
         return list(voices)
+
+    def get_voice(self, voice_id: str) -> VoiceInfo:
+        """Return VoiceInfo for a valid voice ID or raise TTSValidationError."""
+        voices_by_id = {v.id: v for v in self.list_voices()}
+        voice_info = voices_by_id.get(voice_id)
+        if voice_info is None:
+            raise TTSValidationError(f"Unsupported or unknown voice: '{voice_id}'.")
+        return voice_info
 
     def list_languages(self) -> list[dict[str, str]]:
         """Return the supported languages available in this runtime."""
@@ -197,12 +241,13 @@ class TTSEngine:
                 f"Speed must be between {MIN_SPEED} and {MAX_SPEED} (got {speed})."
             )
 
-        voices_by_id = {v.id: v for v in self.list_voices()}
-        voice_info = voices_by_id.get(voice)
-        if voice_info is None:
-            raise TTSValidationError(f"Unsupported or unknown voice: '{voice}'.")
+        voice_info = self.get_voice(voice)
 
-        resolved_lang = lang.strip().lower() if isinstance(lang, str) and lang.strip() else voice_info.language_code
+        resolved_lang = (
+            lang.strip().lower()
+            if isinstance(lang, str) and lang.strip()
+            else voice_info.language_code
+        )
         if resolved_lang not in SUPPORTED_LANGUAGES:
             raise TTSValidationError(
                 f"Unsupported language '{resolved_lang}'. "
@@ -211,14 +256,53 @@ class TTSEngine:
 
         return cleaned_text, voice_info, resolved_lang, float(speed)
 
+    def _synthesize_chunks(
+        self,
+        chunks: list[str],
+        voice_id: str,
+        lang: str,
+        speed: float,
+    ) -> tuple[np.ndarray, int]:
+        kokoro = self._ensure_loaded()
+        segments: list[np.ndarray] = []
+        sample_rate = 24000
+
+        try:
+            with self._lock:
+                for chunk in chunks:
+                    part, sample_rate = kokoro.create(
+                        chunk,
+                        voice=voice_id,
+                        speed=speed,
+                        lang=lang,
+                    )
+                    if len(part) > 0:
+                        segments.append(part)
+        except Exception as exc:
+            raise TTSGenerationError(f"Speech synthesis failed: {exc}") from exc
+
+        combined = concatenate_audio_segments(
+            segments=segments,
+            sample_rate=sample_rate,
+            pause_ms=DEFAULT_PAUSE_MS,
+        )
+        if len(combined) == 0 or not np.all(np.isfinite(combined)):
+            raise TTSGenerationError("Model returned empty or invalid audio data.")
+
+        if float(np.max(np.abs(combined))) == 0.0:
+            raise TTSGenerationError("Model returned completely silent audio.")
+
+        return combined, int(sample_rate)
+
     def generate_wav(
         self,
         text: str,
         voice: str = "af_heart",
         lang: str | None = None,
         speed: float = 1.0,
+        max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS,
     ) -> GenerationResult:
-        """Synthesize text to a local WAV file and return its metadata."""
+        """Synthesize short or long text to a local WAV file and return its metadata."""
         cleaned_text, voice_info, resolved_lang, resolved_speed = self.validate_request(
             text=text,
             voice=voice,
@@ -226,33 +310,24 @@ class TTSEngine:
             speed=speed,
         )
 
-        kokoro = self._ensure_loaded()
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        chunks = split_text_into_chunks(cleaned_text, max_chars=max_chunk_chars)
+        if not chunks:
+            raise TTSValidationError("Text must not be empty.")
 
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         gen_id = uuid.uuid4().hex[:12]
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         filename = f"tts_{timestamp}_{gen_id}.wav"
         file_path = self.output_dir / filename
 
         start_time = time.perf_counter()
-        try:
-            with self._lock:
-                samples, sample_rate = kokoro.create(
-                    cleaned_text,
-                    voice=voice_info.id,
-                    speed=resolved_speed,
-                    lang=resolved_lang,
-                )
-        except Exception as exc:
-            raise TTSGenerationError(f"Speech synthesis failed: {exc}") from exc
-
+        samples, sample_rate = self._synthesize_chunks(
+            chunks=chunks,
+            voice_id=voice_info.id,
+            lang=resolved_lang,
+            speed=resolved_speed,
+        )
         gen_elapsed = time.perf_counter() - start_time
-
-        if len(samples) == 0 or not np.all(np.isfinite(samples)):
-            raise TTSGenerationError("Model returned empty or invalid audio data.")
-
-        if float(np.max(np.abs(samples))) == 0.0:
-            raise TTSGenerationError("Model returned completely silent audio.")
 
         sf.write(str(file_path), samples, sample_rate)
         info = sf.info(str(file_path))
@@ -269,4 +344,58 @@ class TTSEngine:
             sample_rate=int(info.samplerate),
             file_size_bytes=int(file_size),
             generation_seconds=round(gen_elapsed, 3),
+            chunks_count=len(chunks),
+        )
+
+    def get_preview_path(self, voice_id: str) -> Path:
+        """Return the expected cache file path for a voice preview."""
+        voice_info = self.get_voice(voice_id)
+        return self.previews_dir / f"{voice_info.id}.wav"
+
+    def get_or_create_voice_preview(self, voice_id: str) -> PreviewResult:
+        """Return a cached short preview WAV for the given voice, generating once on demand."""
+        voice_info = self.get_voice(voice_id)
+        self.previews_dir.mkdir(parents=True, exist_ok=True)
+        preview_path = self.previews_dir / f"{voice_info.id}.wav"
+
+        if preview_path.is_file() and preview_path.stat().st_size > 0:
+            info = sf.info(str(preview_path))
+            return PreviewResult(
+                voice=voice_info.id,
+                lang=voice_info.language_code,
+                filename=preview_path.name,
+                file_path=preview_path,
+                duration_seconds=round(float(info.duration), 3),
+                sample_rate=int(info.samplerate),
+                cached=True,
+            )
+
+        sample_text = PREVIEW_TEXT_BY_LANG.get(
+            voice_info.language_code,
+            PREVIEW_TEXT_BY_LANG["en-us"],
+        )
+        samples, sample_rate = self._synthesize_chunks(
+            chunks=[sample_text],
+            voice_id=voice_info.id,
+            lang=voice_info.language_code,
+            speed=1.0,
+        )
+
+        temp_path = self.previews_dir / f".{voice_info.id}_{uuid.uuid4().hex[:8]}.tmp.wav"
+        try:
+            sf.write(str(temp_path), samples, sample_rate)
+            temp_path.replace(preview_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+
+        info = sf.info(str(preview_path))
+        return PreviewResult(
+            voice=voice_info.id,
+            lang=voice_info.language_code,
+            filename=preview_path.name,
+            file_path=preview_path,
+            duration_seconds=round(float(info.duration), 3),
+            sample_rate=int(info.samplerate),
+            cached=False,
         )

@@ -21,6 +21,7 @@ from tts_engine import (
 )
 
 SAFE_WAV_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.wav$")
+SAFE_VOICE_ID_RE = re.compile(r"^[a-z]{2}_[a-z0-9_]+$")
 SAFE_DOWNLOAD_STEM_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -42,6 +43,16 @@ class GenerateResponse(BaseModel):
     sample_rate: int
     file_size_bytes: int
     generation_seconds: float
+    chunks_count: int
+
+
+class PreviewResponse(BaseModel):
+    voice: str
+    lang: str
+    audio_url: str
+    duration_seconds: float
+    sample_rate: int
+    cached: bool
 
 
 def _sanitize_download_name(raw_name: str | None, fallback_filename: str) -> str:
@@ -61,7 +72,7 @@ def create_app(engine: TTSEngine | None = None) -> FastAPI:
 
     api = FastAPI(
         title="AI Voice Studio API",
-        version="0.1.0",
+        version="0.2.0",
         description="Local, free text-to-speech API powered by Kokoro-82M (ONNX).",
     )
 
@@ -82,6 +93,7 @@ def create_app(engine: TTSEngine | None = None) -> FastAPI:
             "status": "ok",
             "model_files_present": tts_engine.is_model_files_present(),
             "model_loaded": tts_engine.is_loaded(),
+            "max_text_length": MAX_TEXT_LENGTH,
         }
 
     @api.get("/api/voices")
@@ -94,6 +106,44 @@ def create_app(engine: TTSEngine | None = None) -> FastAPI:
             "voices": voices,
             "languages": tts_engine.list_languages(),
         }
+
+    @api.post("/api/voices/{voice_id}/preview", response_model=PreviewResponse)
+    def create_voice_preview(voice_id: str) -> PreviewResponse:
+        if not SAFE_VOICE_ID_RE.match(voice_id):
+            raise HTTPException(status_code=400, detail="Invalid voice ID.")
+        try:
+            preview = tts_engine.get_or_create_voice_preview(voice_id)
+        except TTSValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TTSModelNotReadyError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except TTSGenerationError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        return PreviewResponse(
+            voice=preview.voice,
+            lang=preview.lang,
+            audio_url=f"/api/voices/{preview.voice}/preview/audio",
+            duration_seconds=preview.duration_seconds,
+            sample_rate=preview.sample_rate,
+            cached=preview.cached,
+        )
+
+    @api.get("/api/voices/{voice_id}/preview/audio")
+    def get_voice_preview_audio(voice_id: str) -> FileResponse:
+        if not SAFE_VOICE_ID_RE.match(voice_id):
+            raise HTTPException(status_code=400, detail="Invalid voice ID.")
+        try:
+            preview_path = tts_engine.get_preview_path(voice_id)
+        except TTSValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TTSModelNotReadyError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        if not preview_path.is_file():
+            raise HTTPException(status_code=404, detail="Voice preview not generated yet.")
+
+        return FileResponse(path=str(preview_path), media_type="audio/wav")
 
     @api.post("/api/generate", response_model=GenerateResponse)
     def generate_audio(payload: GenerateRequest) -> GenerateResponse:
@@ -122,6 +172,7 @@ def create_app(engine: TTSEngine | None = None) -> FastAPI:
             sample_rate=result.sample_rate,
             file_size_bytes=result.file_size_bytes,
             generation_seconds=result.generation_seconds,
+            chunks_count=result.chunks_count,
         )
 
     @api.get("/api/audio/{filename}")
