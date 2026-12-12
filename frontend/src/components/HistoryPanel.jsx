@@ -36,7 +36,7 @@ export default function HistoryPanel({
             Generation History ({items.length})
           </h2>
           <p className="history-subtitle">
-            Saved locally in SQLite — stays available after restarting the app
+            Replay, reuse, or download your recent voiceovers
           </p>
         </div>
         <button

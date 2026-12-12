@@ -22,8 +22,8 @@ const DIALOGUE_SAMPLES = [
     label: "2-Speaker Podcast",
     script:
       "Alice: Welcome back to AI Voice Studio! Today we are testing multi-speaker narration.\n" +
-      "Michael: Thanks Alice. The best part is that every voice runs completely offline on our own laptop.\n" +
-      "Alice: Exactly — zero API keys, zero subscriptions, and all dialogue turns stitch into one clean WAV file.",
+      "Michael: Thanks Alice. Assigning a unique voice to each speaker makes podcasts and stories come alive.\n" +
+      "Alice: Exactly — and every turn stitches together automatically into one clean WAV file.",
   },
   {
     label: "Narrator + Scene",

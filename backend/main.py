@@ -1,4 +1,4 @@
-"""FastAPI local backend for AI Voice Studio."""
+"""FastAPI cloud backend for AI Voice Studio."""
 
 from __future__ import annotations
 
@@ -206,8 +206,8 @@ def create_app(
 
     api = FastAPI(
         title="AI Voice Studio API",
-        version="0.6.0",
-        description="Local and cloud text-to-speech API powered by Kokoro-82M (ONNX).",
+        version="1.0.0",
+        description="Online AI text-to-speech studio API powered by Kokoro-82M (ONNX).",
     )
 
     api.add_middleware(

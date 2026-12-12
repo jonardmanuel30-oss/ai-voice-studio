@@ -136,8 +136,8 @@ export default function LoginGate({
         <h1 className="brand-title">AI Voice Studio</h1>
         <p className="brand-subtitle" style={{ marginBottom: "20px" }}>
           {googleEnabled
-            ? "Sign in with your authorized Gmail account to continue."
-            : "This studio is protected by a passcode. Enter your passcode to continue."}
+            ? "Sign in with Google to start creating AI voiceovers."
+            : "Enter your studio passcode to continue."}
         </p>
 
         {error && (

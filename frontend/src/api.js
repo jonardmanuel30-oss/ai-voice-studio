@@ -52,8 +52,8 @@ export function fetchHealth() {
   return requestJson(
     "/api/health",
     { method: "GET" },
-    "Cannot reach the AI Voice Studio backend. Make sure the server is running and click Retry.",
-    "Backend health check failed"
+    "Unable to reach AI Voice Studio right now. Please try again in a moment.",
+    "Service health check failed"
   );
 }
 
@@ -61,8 +61,8 @@ export function fetchAuthStatus() {
   return requestJson(
     "/api/auth/status",
     { method: "GET" },
-    "Cannot reach the AI Voice Studio backend. Make sure the server is running.",
-    "Could not check login status"
+    "Unable to reach AI Voice Studio right now. Please try again in a moment.",
+    "Could not check sign-in status"
   );
 }
 
@@ -74,8 +74,8 @@ export function loginWithPasscode(password) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ password }),
     },
-    "Cannot reach the backend to unlock. Please try again.",
-    "Unlock failed"
+    "Unable to reach the server to sign in. Please try again.",
+    "Sign-in failed"
   );
 }
 
@@ -87,7 +87,7 @@ export function loginWithGoogleCredential(credential) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ credential }),
     },
-    "Cannot reach the backend to verify your Google account. Please try again.",
+    "Unable to verify your Google account right now. Please try again.",
     "Google Sign-In failed"
   );
 }
@@ -96,8 +96,8 @@ export function logoutSession() {
   return requestJson(
     "/api/auth/logout",
     { method: "POST" },
-    "Cannot reach the backend to lock session.",
-    "Logout failed"
+    "Unable to reach the server to sign out.",
+    "Sign-out failed"
   );
 }
 
@@ -105,7 +105,7 @@ export function fetchVoices() {
   return requestJson(
     "/api/voices",
     { method: "GET" },
-    "Cannot reach the backend to load voices.",
+    "Unable to load available voices right now.",
     "Could not load voices"
   );
 }
@@ -118,7 +118,7 @@ export function generateSpeech({ text, voice, lang, speed }) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text, voice, lang, speed }),
     },
-    "Lost connection to the backend during generation.",
+    "Connection interrupted during audio generation. Please try again.",
     "Speech generation failed"
   );
 }
@@ -134,7 +134,7 @@ export function generateDialogue({ segments, pauseMs = 320 }) {
         pause_ms: pauseMs,
       }),
     },
-    "Lost connection to the backend during multi-speaker generation.",
+    "Connection interrupted during multi-speaker generation. Please try again.",
     "Multi-speaker generation failed"
   );
 }
@@ -143,7 +143,7 @@ export function requestVoicePreview(voiceId) {
   return requestJson(
     `/api/voices/${encodeURIComponent(voiceId)}/preview`,
     { method: "POST" },
-    "Cannot reach the backend to preview this voice.",
+    "Unable to load voice preview right now.",
     "Voice preview failed"
   );
 }
@@ -152,7 +152,7 @@ export function fetchHistory(limit = 50) {
   return requestJson(
     `/api/history?limit=${encodeURIComponent(limit)}`,
     { method: "GET" },
-    "Cannot reach the backend to load history.",
+    "Unable to load history right now.",
     "Could not load history"
   );
 }
@@ -161,7 +161,7 @@ export function deleteHistoryItem(id) {
   return requestJson(
     `/api/history/${encodeURIComponent(id)}`,
     { method: "DELETE" },
-    "Cannot reach the backend to delete history item.",
+    "Unable to delete this clip right now.",
     "Could not delete history entry"
   );
 }

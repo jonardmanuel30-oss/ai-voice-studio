@@ -23,7 +23,7 @@ const CHUNK_ESTIMATE_CHARS = 350;
 const SAMPLE_PROMPTS = [
   {
     label: "Welcome intro",
-    text: "Welcome to AI Voice Studio. Everything you hear is generated locally on your computer with zero paid APIs.",
+    text: "Welcome to AI Voice Studio. Turn your scripts, articles, and stories into natural-sounding voiceovers in seconds.",
   },
   {
     label: "Story opening",
@@ -32,16 +32,16 @@ const SAMPLE_PROMPTS = [
   {
     label: "Multi-paragraph",
     text:
-      "Building a local voice studio means your scripts stay private on your own laptop, without subscriptions or usage limits.\n\n" +
-      "When you paste a longer article or story, AI Voice Studio automatically splits the text at natural sentence and paragraph breaks so your computer processes it smoothly one chunk at a time.\n\n" +
-      "Once every segment is synthesized, the pieces are stitched together with gentle pauses into a single clean WAV track.",
+      "Welcome to AI Voice Studio, your online workspace for turning written scripts into natural spoken audio.\n\n" +
+      "When you paste a longer article or story, the studio automatically splits your script at natural sentence and paragraph breaks for smooth pacing.\n\n" +
+      "Once every segment is synthesized, all parts are stitched together with clean pauses into a single downloadable WAV track.",
   },
 ];
 
 const DEFAULT_DIALOGUE_SCRIPT =
-  "Alice: Welcome back to AI Voice Studio! Today we are testing multi-speaker narration.\n" +
-  "Michael: Thanks Alice. Every character gets their own local AI voice, right on this laptop.\n" +
-  "Alice: And all turns combine seamlessly into a single WAV track.";
+  "Alice: Welcome back to AI Voice Studio! Today we are recording a multi-speaker dialogue.\n" +
+  "Michael: Thanks Alice. Every character gets their own distinct AI voice with custom speed control.\n" +
+  "Alice: And all turns combine seamlessly into one studio-ready WAV track.";
 
 export default function App() {
   const [studioMode, setStudioMode] = useState("single"); // single | dialogue
@@ -148,9 +148,9 @@ export default function App() {
       setAuthState("unlocked");
 
       if (!health.model_files_present) {
-        setBackendStatus("offline");
+        setBackendStatus("unavailable");
         setErrorMessage(
-          "Backend is running, but Kokoro model files are missing in models/kokoro/."
+          "The voice engine is currently unavailable. Please try again in a moment."
         );
         return;
       }
@@ -183,8 +183,10 @@ export default function App() {
         return;
       }
       setAuthState("unlocked");
-      setBackendStatus("offline");
-      setErrorMessage(err instanceof Error ? err.message : "Failed to connect to backend.");
+      setBackendStatus("unavailable");
+      setErrorMessage(
+        err instanceof Error ? err.message : "Unable to connect to AI Voice Studio."
+      );
     }
   }, []);
 
@@ -399,7 +401,7 @@ export default function App() {
         <div>
           <h1 className="brand-title">AI Voice Studio</h1>
           <p className="brand-subtitle">
-            Local text-to-speech powered by Kokoro-82M (ONNX) — 100% free &amp; offline
+            Online AI text-to-speech — lifelike voices &amp; multi-speaker narration
           </p>
         </div>
 
@@ -408,20 +410,20 @@ export default function App() {
             className={`status-pill ${
               backendStatus === "ready"
                 ? "ready"
-                : backendStatus === "offline"
+                : backendStatus === "unavailable"
                   ? "offline"
                   : ""
             }`}
           >
             <span className="status-dot" aria-hidden="true" />
             {backendStatus === "ready"
-              ? `Connected · ${voices.length} voices`
+              ? `Online · ${voices.length} voices`
               : backendStatus === "checking"
-                ? "Connecting to backend..."
-                : "Backend offline"}
+                ? "Connecting..."
+                : "Service unavailable"}
           </span>
 
-          {backendStatus === "offline" && (
+          {backendStatus === "unavailable" && (
             <button type="button" className="secondary-btn" onClick={loadBackendData}>
               Retry
             </button>
@@ -671,7 +673,7 @@ export default function App() {
               {isGenerating ? (
                 <>
                   <span className="spinner" aria-hidden="true" />
-                  Generating on CPU... ({elapsedSeconds.toFixed(1)}s)
+                  Generating audio... ({elapsedSeconds.toFixed(1)}s)
                 </>
               ) : (
                 `Generate Speech${selectedVoiceObj ? ` · ${selectedVoiceObj.name}` : ""}`
@@ -748,6 +750,12 @@ export default function App() {
           onRefresh={refreshHistory}
         />
       )}
+
+      <footer className="studio-footer">
+        <span>AI Voice Studio</span>
+        <span>·</span>
+        <span>Voice synthesis powered by Kokoro-82M (Apache-2.0)</span>
+      </footer>
     </div>
   );
 }
