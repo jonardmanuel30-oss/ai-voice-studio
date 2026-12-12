@@ -1,4 +1,4 @@
-import { buildDownloadUrl } from "../api.js";
+import { buildDownloadUrl, buildSidecarUrl } from "../api.js";
 
 function formatTimestamp(isoString) {
   if (!isoString) return "";
@@ -103,6 +103,26 @@ export default function HistoryPanel({
                       download
                     >
                       WAV
+                    </a>
+                  )}
+
+                  {item.subtitles_url && (
+                    <a
+                      className="secondary-btn"
+                      href={buildSidecarUrl(item.subtitles_url)}
+                      download
+                    >
+                      SRT
+                    </a>
+                  )}
+
+                  {item.bundle_url && (
+                    <a
+                      className="secondary-btn"
+                      href={buildSidecarUrl(item.bundle_url)}
+                      download
+                    >
+                      ZIP
                     </a>
                   )}
 

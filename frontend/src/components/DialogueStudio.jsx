@@ -19,6 +19,13 @@ const PREFERRED_DEFAULT_VOICES = [
 
 const DIALOGUE_SAMPLES = [
   {
+    label: "3-Character RPG Cutscene",
+    script:
+      "Narrator: Thunder rolled across the obsidian bridge as the airship descended.\n" +
+      "Captain: Hold the line! Nobody crosses until the beacon is lit.\n" +
+      "Scout: Captain, the gate is opening — we have thirty seconds!",
+  },
+  {
     label: "2-Speaker Podcast",
     script:
       "Alice: Welcome back to AI Voice Studio! Today we are testing multi-speaker narration.\n" +

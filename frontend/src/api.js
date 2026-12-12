@@ -221,3 +221,12 @@ export function buildDownloadUrl(audioUrl, customFilename) {
   }
   return `${audioUrl}?${params.toString()}`;
 }
+
+export function buildSidecarUrl(sidecarUrl, customFilename) {
+  if (!sidecarUrl) return "";
+  if (customFilename && customFilename.trim()) {
+    const params = new URLSearchParams({ name: customFilename.trim() });
+    return `${sidecarUrl}?${params.toString()}`;
+  }
+  return sidecarUrl;
+}
