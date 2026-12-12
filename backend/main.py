@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from database import HistoryDatabase, HistoryEntry
 from tts_engine import (
     MAX_SPEED,
     MAX_TEXT_LENGTH,
@@ -22,6 +23,7 @@ from tts_engine import (
 
 SAFE_WAV_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.wav$")
 SAFE_VOICE_ID_RE = re.compile(r"^[a-z]{2}_[a-z0-9_]+$")
+SAFE_ENTRY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SAFE_DOWNLOAD_STEM_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -34,6 +36,7 @@ class GenerateRequest(BaseModel):
 
 class GenerateResponse(BaseModel):
     id: str
+    text: str
     filename: str
     audio_url: str
     voice: str
@@ -44,6 +47,21 @@ class GenerateResponse(BaseModel):
     file_size_bytes: int
     generation_seconds: float
     chunks_count: int
+    created_at: str
+
+
+class HistoryItemResponse(GenerateResponse):
+    audio_exists: bool
+
+
+class HistoryListResponse(BaseModel):
+    items: list[HistoryItemResponse]
+
+
+class DeleteHistoryResponse(BaseModel):
+    deleted: bool
+    id: str
+    file_deleted: bool
 
 
 class PreviewResponse(BaseModel):
@@ -67,12 +85,40 @@ def _sanitize_download_name(raw_name: str | None, fallback_filename: str) -> str
     return f"{cleaned[:80]}.wav"
 
 
-def create_app(engine: TTSEngine | None = None) -> FastAPI:
+def _entry_to_response(entry: HistoryEntry, output_dir_resolved) -> HistoryItemResponse:
+    audio_exists = False
+    if SAFE_WAV_FILENAME_RE.match(entry.filename) and ".." not in entry.filename:
+        candidate = (output_dir_resolved / entry.filename).resolve()
+        audio_exists = candidate.parent == output_dir_resolved and candidate.is_file()
+
+    return HistoryItemResponse(
+        id=entry.id,
+        text=entry.text,
+        filename=entry.filename,
+        audio_url=f"/api/audio/{entry.filename}",
+        voice=entry.voice,
+        lang=entry.lang,
+        speed=entry.speed,
+        duration_seconds=entry.duration_seconds,
+        sample_rate=entry.sample_rate,
+        file_size_bytes=entry.file_size_bytes,
+        generation_seconds=entry.generation_seconds,
+        chunks_count=entry.chunks_count,
+        created_at=entry.created_at,
+        audio_exists=audio_exists,
+    )
+
+
+def create_app(
+    engine: TTSEngine | None = None,
+    db: HistoryDatabase | None = None,
+) -> FastAPI:
     tts_engine = engine or TTSEngine()
+    history_db = db or HistoryDatabase()
 
     api = FastAPI(
         title="AI Voice Studio API",
-        version="0.2.0",
+        version="0.3.0",
         description="Local, free text-to-speech API powered by Kokoro-82M (ONNX).",
     )
 
@@ -161,18 +207,68 @@ def create_app(engine: TTSEngine | None = None) -> FastAPI:
         except TTSGenerationError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-        return GenerateResponse(
-            id=result.id,
-            filename=result.filename,
-            audio_url=f"/api/audio/{result.filename}",
+        saved = history_db.add_entry(
+            entry_id=result.id,
+            text=payload.text.strip(),
             voice=result.voice,
             lang=result.lang,
             speed=result.speed,
+            filename=result.filename,
             duration_seconds=result.duration_seconds,
             sample_rate=result.sample_rate,
             file_size_bytes=result.file_size_bytes,
             generation_seconds=result.generation_seconds,
             chunks_count=result.chunks_count,
+        )
+
+        return GenerateResponse(
+            id=saved.id,
+            text=saved.text,
+            filename=saved.filename,
+            audio_url=f"/api/audio/{saved.filename}",
+            voice=saved.voice,
+            lang=saved.lang,
+            speed=saved.speed,
+            duration_seconds=saved.duration_seconds,
+            sample_rate=saved.sample_rate,
+            file_size_bytes=saved.file_size_bytes,
+            generation_seconds=saved.generation_seconds,
+            chunks_count=saved.chunks_count,
+            created_at=saved.created_at,
+        )
+
+    @api.get("/api/history", response_model=HistoryListResponse)
+    def get_history(limit: int = Query(default=100, ge=1, le=500)) -> HistoryListResponse:
+        entries = history_db.list_entries(limit=limit)
+        output_root = tts_engine.output_dir.resolve()
+        return HistoryListResponse(
+            items=[_entry_to_response(entry, output_root) for entry in entries]
+        )
+
+    @api.delete("/api/history/{generation_id}", response_model=DeleteHistoryResponse)
+    def delete_history_entry(generation_id: str) -> DeleteHistoryResponse:
+        if not SAFE_ENTRY_ID_RE.match(generation_id):
+            raise HTTPException(status_code=400, detail="Invalid history ID.")
+
+        deleted_entry = history_db.delete_entry(generation_id)
+        if deleted_entry is None:
+            raise HTTPException(status_code=404, detail="History entry not found.")
+
+        file_deleted = False
+        if (
+            SAFE_WAV_FILENAME_RE.match(deleted_entry.filename)
+            and ".." not in deleted_entry.filename
+        ):
+            output_root = tts_engine.output_dir.resolve()
+            candidate = (output_root / deleted_entry.filename).resolve()
+            if candidate.parent == output_root and candidate.is_file():
+                candidate.unlink()
+                file_deleted = True
+
+        return DeleteHistoryResponse(
+            deleted=True,
+            id=generation_id,
+            file_deleted=file_deleted,
         )
 
     @api.get("/api/audio/{filename}")

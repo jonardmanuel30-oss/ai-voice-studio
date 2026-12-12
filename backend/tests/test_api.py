@@ -1,4 +1,4 @@
-"""API integration and error-handling tests for backend/main.py."""
+"""API integration, history persistence, and error-handling tests for backend/main.py."""
 
 from __future__ import annotations
 
@@ -14,15 +14,31 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from database import HistoryDatabase  # noqa: E402
 from main import create_app  # noqa: E402
 from tts_engine import TTSEngine  # noqa: E402
 
 
 @pytest.fixture(scope="module")
-def api_client(tmp_path_factory: pytest.TempPathFactory) -> TestClient:
-    out_dir = tmp_path_factory.mktemp("api_audio_out")
-    engine = TTSEngine(output_dir=out_dir)
-    app = create_app(engine=engine)
+def shared_engine_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("api_audio_out")
+
+
+@pytest.fixture(scope="module")
+def shared_engine(shared_engine_dir: Path) -> TTSEngine:
+    engine = TTSEngine(output_dir=shared_engine_dir)
+    engine.load()
+    return engine
+
+
+@pytest.fixture(scope="module")
+def api_client(
+    shared_engine: TTSEngine,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> TestClient:
+    db_path = tmp_path_factory.mktemp("api_db") / "test_history.db"
+    db = HistoryDatabase(db_path=db_path)
+    app = create_app(engine=shared_engine, db=db)
     return TestClient(app)
 
 
@@ -56,6 +72,8 @@ def test_generate_and_fetch_wav_audio(api_client: TestClient) -> None:
     )
     assert response.status_code == 200
     body = response.json()
+    assert body["text"] == "Hello from the FastAPI backend!"
+    assert body["created_at"]
     assert body["filename"].endswith(".wav")
     assert body["audio_url"] == f"/api/audio/{body['filename']}"
     assert body["sample_rate"] == 24000
@@ -139,3 +157,51 @@ def test_voice_preview_endpoint_and_caching(api_client: TestClient) -> None:
     samples, sample_rate = sf.read(io.BytesIO(audio_resp.content))
     assert sample_rate == 24000
     assert len(samples) > 0
+
+
+def test_history_persists_across_app_restart_and_deletes_audio_file(
+    shared_engine: TTSEngine,
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "restart_history.db"
+
+    # App instance 1: generate a clip
+    client1 = TestClient(
+        create_app(engine=shared_engine, db=HistoryDatabase(db_path=db_file))
+    )
+    gen_resp = client1.post(
+        "/api/generate",
+        json={"text": "Saved permanently in SQLite.", "voice": "af_heart", "speed": 1.0},
+    )
+    assert gen_resp.status_code == 200
+    created = gen_resp.json()
+
+    # App instance 2 (simulating full backend restart): history + audio still present
+    client2 = TestClient(
+        create_app(engine=shared_engine, db=HistoryDatabase(db_path=db_file))
+    )
+    hist_resp = client2.get("/api/history")
+    assert hist_resp.status_code == 200
+    items = hist_resp.json()["items"]
+    assert len(items) == 1
+    assert items[0]["id"] == created["id"]
+    assert items[0]["text"] == "Saved permanently in SQLite."
+    assert items[0]["audio_exists"] is True
+
+    replay_resp = client2.get(items[0]["audio_url"])
+    assert replay_resp.status_code == 200
+
+    # Delete entry -> removes DB row AND underlying WAV file
+    del_resp = client2.delete(f"/api/history/{created['id']}")
+    assert del_resp.status_code == 200
+    assert del_resp.json() == {
+        "deleted": True,
+        "id": created["id"],
+        "file_deleted": True,
+    }
+
+    # Verify DB row and WAV file are both gone
+    assert client2.get("/api/history").json()["items"] == []
+    assert client2.get(created["audio_url"]).status_code == 404
+    assert client2.delete(f"/api/history/{created['id']}").status_code == 404
+    assert client2.delete("/api/history/bad!!id").status_code == 400
