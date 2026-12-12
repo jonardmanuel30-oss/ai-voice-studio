@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   buildDownloadUrl,
+  deleteHistoryItem,
   fetchHealth,
+  fetchHistory,
   fetchVoices,
   generateSpeech,
   requestVoicePreview,
 } from "./api.js";
+import HistoryPanel from "./components/HistoryPanel.jsx";
 import "./App.css";
 
 const DEFAULT_MAX_CHARS = 25000;
@@ -51,7 +54,9 @@ export default function App() {
   const previewAudioRef = useRef(null);
 
   const [currentClip, setCurrentClip] = useState(null);
-  const [sessionClips, setSessionClips] = useState([]);
+  const [historyItems, setHistoryItems] = useState([]);
+  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
+  const [deletingHistoryId, setDeletingHistoryId] = useState(null);
 
   const stopPreviewPlayback = useCallback(() => {
     if (previewAudioRef.current) {
@@ -71,6 +76,20 @@ export default function App() {
     };
   }, []);
 
+  const refreshHistory = useCallback(async () => {
+    setIsHistoryLoading(true);
+    try {
+      const data = await fetchHistory(50);
+      setHistoryItems(data.items || []);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Failed to load generation history."
+      );
+    } finally {
+      setIsHistoryLoading(false);
+    }
+  }, []);
+
   const loadBackendData = useCallback(async () => {
     setBackendStatus("checking");
     setErrorMessage("");
@@ -87,11 +106,15 @@ export default function App() {
         return;
       }
 
-      const data = await fetchVoices();
-      const loadedVoices = data.voices || [];
-      const loadedLanguages = data.languages || [];
+      const [voicesData, historyData] = await Promise.all([
+        fetchVoices(),
+        fetchHistory(50),
+      ]);
+      const loadedVoices = voicesData.voices || [];
+      const loadedLanguages = voicesData.languages || [];
       setVoices(loadedVoices);
       setLanguages(loadedLanguages);
+      setHistoryItems(historyData.items || []);
 
       if (loadedVoices.length > 0) {
         const hasDefault = loadedVoices.some((v) => v.id === "af_heart");
@@ -190,6 +213,36 @@ export default function App() {
     }
   };
 
+  const handleReuseHistoryItem = (item) => {
+    stopPreviewPlayback();
+    setText(item.text);
+    if (item.lang) {
+      setSelectedLang(item.lang);
+    }
+    if (item.voice && voices.some((v) => v.id === item.voice)) {
+      setSelectedVoice(item.voice);
+    }
+    if (typeof item.speed === "number") {
+      setSpeed(item.speed);
+    }
+  };
+
+  const handleDeleteHistoryItem = async (id) => {
+    setErrorMessage("");
+    setDeletingHistoryId(id);
+    try {
+      await deleteHistoryItem(id);
+      setHistoryItems((prev) => prev.filter((item) => item.id !== id));
+      setCurrentClip((prev) => (prev && prev.id === id ? null : prev));
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Could not delete history entry."
+      );
+    } finally {
+      setDeletingHistoryId(null);
+    }
+  };
+
   const trimmedText = text.trim();
   const charCount = text.length;
   const wordCount = trimmedText ? trimmedText.split(/\s+/).length : 0;
@@ -222,11 +275,11 @@ export default function App() {
 
       const clip = {
         ...result,
-        textPreview: trimmedText,
+        audio_exists: true,
         downloadName: customFilename.trim(),
       };
       setCurrentClip(clip);
-      setSessionClips((prev) => [clip, ...prev].slice(0, 10));
+      setHistoryItems((prev) => [clip, ...prev.filter((item) => item.id !== clip.id)]);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "Audio generation failed.");
     } finally {
@@ -473,7 +526,7 @@ export default function App() {
       {currentClip && (
         <section className="card player-card" aria-label="Generated audio player">
           <div className="card-header">
-            <h2 className="card-title">Generated Audio</h2>
+            <h2 className="card-title">Now Playing</h2>
             <a
               className="secondary-btn"
               href={buildDownloadUrl(
@@ -496,53 +549,34 @@ export default function App() {
           <div className="meta-row">
             <span className="meta-pill">Voice: {currentClip.voice}</span>
             <span className="meta-pill">Language: {currentClip.lang}</span>
-            <span className="meta-pill">Speed: {currentClip.speed.toFixed(2)}x</span>
             <span className="meta-pill">
-              Duration: {currentClip.duration_seconds.toFixed(2)}s
+              Speed: {Number(currentClip.speed).toFixed(2)}x
+            </span>
+            <span className="meta-pill">
+              Duration: {Number(currentClip.duration_seconds).toFixed(2)}s
             </span>
             {currentClip.chunks_count > 1 && (
               <span className="meta-pill">Chunks: {currentClip.chunks_count}</span>
             )}
             <span className="meta-pill">{currentClip.sample_rate} Hz WAV</span>
             <span className="meta-pill">
-              Generated in {currentClip.generation_seconds.toFixed(2)}s
+              Generated in {Number(currentClip.generation_seconds).toFixed(2)}s
             </span>
           </div>
-
-          {sessionClips.length > 1 && (
-            <div>
-              <div className="field-label-row">
-                <span>Recent in this session ({sessionClips.length})</span>
-              </div>
-              <ul className="session-list">
-                {sessionClips.map((clip) => (
-                  <li
-                    key={clip.id}
-                    className={`session-item ${
-                      clip.id === currentClip.id ? "active" : ""
-                    }`}
-                  >
-                    <div>
-                      <div className="session-text">{clip.textPreview}</div>
-                      <div className="session-meta">
-                        {clip.voice} · {clip.speed.toFixed(2)}x ·{" "}
-                        {clip.duration_seconds.toFixed(1)}s
-                        {clip.chunks_count > 1 ? ` · ${clip.chunks_count} chunks` : ""}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="secondary-btn"
-                      onClick={() => setCurrentClip(clip)}
-                    >
-                      Play
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
         </section>
+      )}
+
+      {backendStatus === "ready" && (
+        <HistoryPanel
+          items={historyItems}
+          activeClipId={currentClip?.id || null}
+          deletingId={deletingHistoryId}
+          isLoading={isHistoryLoading}
+          onPlay={(item) => setCurrentClip(item)}
+          onReuse={handleReuseHistoryItem}
+          onDelete={handleDeleteHistoryItem}
+          onRefresh={refreshHistory}
+        />
       )}
     </div>
   );

@@ -94,6 +94,42 @@ export async function requestVoicePreview(voiceId) {
   return response.json();
 }
 
+export async function fetchHistory(limit = 50) {
+  let response;
+  try {
+    response = await fetch(`/api/history?limit=${encodeURIComponent(limit)}`);
+  } catch {
+    throw new Error(
+      "Cannot reach the local backend to load history. Check that Uvicorn is running."
+    );
+  }
+  if (!response.ok) {
+    throw new Error(
+      await parseErrorMessage(response, `Could not load history (${response.status}).`)
+    );
+  }
+  return response.json();
+}
+
+export async function deleteHistoryItem(id) {
+  let response;
+  try {
+    response = await fetch(`/api/history/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  } catch {
+    throw new Error(
+      "Cannot reach the local backend to delete history item. Check that Uvicorn is running."
+    );
+  }
+  if (!response.ok) {
+    throw new Error(
+      await parseErrorMessage(response, `Could not delete history entry (${response.status}).`)
+    );
+  }
+  return response.json();
+}
+
 export function buildDownloadUrl(audioUrl, customFilename) {
   const params = new URLSearchParams({ download: "true" });
   if (customFilename && customFilename.trim()) {
