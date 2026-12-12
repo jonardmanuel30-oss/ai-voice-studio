@@ -6,12 +6,13 @@ from dataclasses import asdict
 from pathlib import Path
 import re
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from auth import AuthManager, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS
 from config import get_cors_origins, get_frontend_dist_dir
 from database import HistoryDatabase, HistoryEntry
 from tts_engine import (
@@ -100,6 +101,31 @@ class PreviewResponse(BaseModel):
     cached: bool
 
 
+class LoginRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class AuthStatusResponse(BaseModel):
+    auth_enabled: bool
+    authenticated: bool
+
+
+def _is_https_request(request: Request) -> bool:
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if forwarded_proto:
+        return forwarded_proto == "https"
+    return request.url.scheme == "https"
+
+
+def _client_ip(request: Request) -> str:
+    forwarded_for = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded_for:
+        return forwarded_for
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
 def _sanitize_download_name(raw_name: str | None, fallback_filename: str) -> str:
     if not raw_name or not raw_name.strip():
         return fallback_filename
@@ -140,9 +166,11 @@ def create_app(
     engine: TTSEngine | None = None,
     db: HistoryDatabase | None = None,
     frontend_dist_dir: Path | None = None,
+    auth: AuthManager | None = None,
 ) -> FastAPI:
     tts_engine = engine or TTSEngine()
     history_db = db or HistoryDatabase()
+    auth_manager = auth if auth is not None else AuthManager.from_env()
     dist_dir = (
         Path(frontend_dist_dir).resolve()
         if frontend_dist_dir is not None
@@ -151,17 +179,27 @@ def create_app(
 
     api = FastAPI(
         title="AI Voice Studio API",
-        version="0.4.0",
+        version="0.5.0",
         description="Local and cloud text-to-speech API powered by Kokoro-82M (ONNX).",
     )
 
     api.add_middleware(
         CORSMiddleware,
         allow_origins=get_cors_origins(),
-        allow_credentials=False,
+        allow_credentials=True,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
+
+    def require_auth(request: Request) -> None:
+        if not auth_manager.enabled:
+            return
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if not auth_manager.verify_session_token(token):
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication required. Please unlock AI Voice Studio.",
+            )
 
     @api.get("/api/health")
     def health() -> dict[str, object]:
@@ -170,9 +208,68 @@ def create_app(
             "model_files_present": tts_engine.is_model_files_present(),
             "model_loaded": tts_engine.is_loaded(),
             "max_text_length": MAX_TEXT_LENGTH,
+            "auth_enabled": auth_manager.enabled,
         }
 
-    @api.get("/api/voices")
+    @api.get("/api/auth/status", response_model=AuthStatusResponse)
+    def auth_status(request: Request) -> AuthStatusResponse:
+        if not auth_manager.enabled:
+            return AuthStatusResponse(auth_enabled=False, authenticated=True)
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        return AuthStatusResponse(
+            auth_enabled=True,
+            authenticated=auth_manager.verify_session_token(token),
+        )
+
+    @api.post("/api/auth/login", response_model=AuthStatusResponse)
+    def auth_login(
+        payload: LoginRequest,
+        request: Request,
+        response: Response,
+    ) -> AuthStatusResponse:
+        if not auth_manager.enabled:
+            return AuthStatusResponse(auth_enabled=False, authenticated=True)
+
+        client_key = _client_ip(request)
+        if auth_manager.is_rate_limited(client_key):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed passcode attempts. Please wait a few minutes and try again.",
+            )
+
+        if not auth_manager.verify_password(payload.password):
+            auth_manager.record_failed_attempt(client_key)
+            raise HTTPException(status_code=401, detail="Incorrect passcode.")
+
+        auth_manager.clear_attempts(client_key)
+        token = auth_manager.create_session_token()
+        https = _is_https_request(request)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            secure=https,
+            samesite="none" if https else "lax",
+            path="/",
+        )
+        return AuthStatusResponse(auth_enabled=True, authenticated=True)
+
+    @api.post("/api/auth/logout", response_model=AuthStatusResponse)
+    def auth_logout(request: Request, response: Response) -> AuthStatusResponse:
+        https = _is_https_request(request)
+        response.delete_cookie(
+            key=SESSION_COOKIE_NAME,
+            path="/",
+            secure=https,
+            samesite="none" if https else "lax",
+        )
+        return AuthStatusResponse(
+            auth_enabled=auth_manager.enabled,
+            authenticated=not auth_manager.enabled,
+        )
+
+    @api.get("/api/voices", dependencies=[Depends(require_auth)])
     def list_voices() -> dict[str, object]:
         try:
             voices = [asdict(v) for v in tts_engine.list_voices()]
@@ -183,7 +280,11 @@ def create_app(
             "languages": tts_engine.list_languages(),
         }
 
-    @api.post("/api/voices/{voice_id}/preview", response_model=PreviewResponse)
+    @api.post(
+        "/api/voices/{voice_id}/preview",
+        response_model=PreviewResponse,
+        dependencies=[Depends(require_auth)],
+    )
     def create_voice_preview(voice_id: str) -> PreviewResponse:
         if not SAFE_VOICE_ID_RE.match(voice_id):
             raise HTTPException(status_code=400, detail="Invalid voice ID.")
@@ -205,7 +306,7 @@ def create_app(
             cached=preview.cached,
         )
 
-    @api.get("/api/voices/{voice_id}/preview/audio")
+    @api.get("/api/voices/{voice_id}/preview/audio", dependencies=[Depends(require_auth)])
     def get_voice_preview_audio(voice_id: str) -> FileResponse:
         if not SAFE_VOICE_ID_RE.match(voice_id):
             raise HTTPException(status_code=400, detail="Invalid voice ID.")
@@ -221,7 +322,11 @@ def create_app(
 
         return FileResponse(path=str(preview_path), media_type="audio/wav")
 
-    @api.post("/api/generate", response_model=GenerateResponse)
+    @api.post(
+        "/api/generate",
+        response_model=GenerateResponse,
+        dependencies=[Depends(require_auth)],
+    )
     def generate_audio(payload: GenerateRequest) -> GenerateResponse:
         try:
             result = tts_engine.generate_wav(
@@ -267,7 +372,11 @@ def create_app(
             created_at=saved.created_at,
         )
 
-    @api.post("/api/generate-dialogue", response_model=GenerateResponse)
+    @api.post(
+        "/api/generate-dialogue",
+        response_model=GenerateResponse,
+        dependencies=[Depends(require_auth)],
+    )
     def generate_dialogue_audio(payload: GenerateDialogueRequest) -> GenerateResponse:
         engine_segments = [
             DialogueSegmentInput(
@@ -324,7 +433,11 @@ def create_app(
             created_at=saved.created_at,
         )
 
-    @api.get("/api/history", response_model=HistoryListResponse)
+    @api.get(
+        "/api/history",
+        response_model=HistoryListResponse,
+        dependencies=[Depends(require_auth)],
+    )
     def get_history(limit: int = Query(default=100, ge=1, le=500)) -> HistoryListResponse:
         entries = history_db.list_entries(limit=limit)
         output_root = tts_engine.output_dir.resolve()
@@ -332,7 +445,11 @@ def create_app(
             items=[_entry_to_response(entry, output_root) for entry in entries]
         )
 
-    @api.delete("/api/history/{generation_id}", response_model=DeleteHistoryResponse)
+    @api.delete(
+        "/api/history/{generation_id}",
+        response_model=DeleteHistoryResponse,
+        dependencies=[Depends(require_auth)],
+    )
     def delete_history_entry(generation_id: str) -> DeleteHistoryResponse:
         if not SAFE_ENTRY_ID_RE.match(generation_id):
             raise HTTPException(status_code=400, detail="Invalid history ID.")
@@ -358,7 +475,7 @@ def create_app(
             file_deleted=file_deleted,
         )
 
-    @api.get("/api/audio/{filename}")
+    @api.get("/api/audio/{filename}", dependencies=[Depends(require_auth)])
     def get_audio(
         filename: str,
         download: bool = Query(default=False),
