@@ -1,0 +1,88 @@
+"""Unit tests for backend/database.py (SQLite history persistence)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from database import HistoryDatabase  # noqa: E402
+
+
+def test_add_list_get_and_delete_entries(tmp_path: Path) -> None:
+    db_file = tmp_path / "test_history.db"
+    db = HistoryDatabase(db_path=db_file)
+
+    assert db.list_entries() == []
+
+    first = db.add_entry(
+        entry_id="clip001",
+        text="First line of speech.",
+        voice="af_heart",
+        lang="en-us",
+        speed=1.0,
+        filename="tts_001.wav",
+        duration_seconds=2.1,
+        sample_rate=24000,
+        file_size_bytes=100800,
+        generation_seconds=1.5,
+        chunks_count=1,
+        created_at="2026-12-12T10:00:00+00:00",
+    )
+    second = db.add_entry(
+        entry_id="clip002",
+        text="Second line of speech.",
+        voice="bm_george",
+        lang="en-gb",
+        speed=1.15,
+        filename="tts_002.wav",
+        duration_seconds=3.4,
+        sample_rate=24000,
+        file_size_bytes=163200,
+        generation_seconds=2.2,
+        chunks_count=2,
+        created_at="2026-12-12T10:05:00+00:00",
+    )
+
+    entries = db.list_entries()
+    assert [e.id for e in entries] == [second.id, first.id]
+
+    fetched = db.get_entry("clip001")
+    assert fetched is not None
+    assert fetched.voice == "af_heart"
+    assert fetched.filename == "tts_001.wav"
+
+    deleted = db.delete_entry("clip001")
+    assert deleted is not None
+    assert deleted.id == "clip001"
+    assert db.get_entry("clip001") is None
+    assert db.delete_entry("nonexistent") is None
+    assert [e.id for e in db.list_entries()] == ["clip002"]
+
+
+def test_entries_persist_across_database_reopen(tmp_path: Path) -> None:
+    db_file = tmp_path / "persist.db"
+    db1 = HistoryDatabase(db_path=db_file)
+    db1.add_entry(
+        entry_id="restart01",
+        text="Still here after restart!",
+        voice="am_michael",
+        lang="en-us",
+        speed=1.0,
+        filename="tts_restart01.wav",
+        duration_seconds=1.8,
+        sample_rate=24000,
+        file_size_bytes=86400,
+        generation_seconds=1.1,
+        chunks_count=1,
+    )
+
+    # Simulate restarting the application with a brand-new HistoryDatabase instance
+    db2 = HistoryDatabase(db_path=db_file)
+    entries = db2.list_entries()
+    assert len(entries) == 1
+    assert entries[0].id == "restart01"
+    assert entries[0].text == "Still here after restart!"
