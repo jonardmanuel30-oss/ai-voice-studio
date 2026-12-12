@@ -12,7 +12,14 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from auth import AuthManager, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS
+from auth import (
+    AuthForbiddenError,
+    AuthInvalidCredentialError,
+    AuthManager,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    SessionUser,
+)
 from config import get_cors_origins, get_frontend_dist_dir
 from database import HistoryDatabase, HistoryEntry
 from tts_engine import (
@@ -105,9 +112,23 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=256)
 
 
+class GoogleLoginRequest(BaseModel):
+    credential: str = Field(..., min_length=10, max_length=8192)
+
+
+class AuthUserResponse(BaseModel):
+    email: str | None = None
+    name: str | None = None
+    method: str
+
+
 class AuthStatusResponse(BaseModel):
     auth_enabled: bool
     authenticated: bool
+    google_enabled: bool = False
+    google_client_id: str | None = None
+    password_enabled: bool = False
+    user: AuthUserResponse | None = None
 
 
 def _is_https_request(request: Request) -> bool:
@@ -211,15 +232,76 @@ def create_app(
             "auth_enabled": auth_manager.enabled,
         }
 
+    def _build_auth_status(
+        authenticated: bool,
+        user: SessionUser | None = None,
+    ) -> AuthStatusResponse:
+        user_payload = (
+            AuthUserResponse(email=user.email, name=user.name, method=user.method)
+            if authenticated and user is not None and user.method != "none"
+            else None
+        )
+        return AuthStatusResponse(
+            auth_enabled=auth_manager.enabled,
+            authenticated=authenticated,
+            google_enabled=auth_manager.google_enabled,
+            google_client_id=auth_manager.google_client_id,
+            password_enabled=auth_manager.password_enabled,
+            user=user_payload,
+        )
+
+    def _set_session_cookie(request: Request, response: Response, user: SessionUser) -> None:
+        token = auth_manager.create_session_token(user=user)
+        https = _is_https_request(request)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            secure=https,
+            samesite="none" if https else "lax",
+            path="/",
+        )
+
     @api.get("/api/auth/status", response_model=AuthStatusResponse)
     def auth_status(request: Request) -> AuthStatusResponse:
         if not auth_manager.enabled:
-            return AuthStatusResponse(auth_enabled=False, authenticated=True)
+            return _build_auth_status(authenticated=True)
         token = request.cookies.get(SESSION_COOKIE_NAME)
-        return AuthStatusResponse(
-            auth_enabled=True,
-            authenticated=auth_manager.verify_session_token(token),
-        )
+        user = auth_manager.parse_session_token(token)
+        return _build_auth_status(authenticated=user is not None, user=user)
+
+    @api.post("/api/auth/google", response_model=AuthStatusResponse)
+    def auth_google_login(
+        payload: GoogleLoginRequest,
+        request: Request,
+        response: Response,
+    ) -> AuthStatusResponse:
+        if not auth_manager.google_enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="Sign in with Google is not configured on this server.",
+            )
+
+        client_key = _client_ip(request)
+        if auth_manager.is_rate_limited(client_key):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed sign-in attempts. Please wait a few minutes and try again.",
+            )
+
+        try:
+            user = auth_manager.verify_google_credential(payload.credential)
+        except AuthForbiddenError as exc:
+            auth_manager.record_failed_attempt(client_key)
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except AuthInvalidCredentialError as exc:
+            auth_manager.record_failed_attempt(client_key)
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+        auth_manager.clear_attempts(client_key)
+        _set_session_cookie(request, response, user)
+        return _build_auth_status(authenticated=True, user=user)
 
     @api.post("/api/auth/login", response_model=AuthStatusResponse)
     def auth_login(
@@ -228,7 +310,12 @@ def create_app(
         response: Response,
     ) -> AuthStatusResponse:
         if not auth_manager.enabled:
-            return AuthStatusResponse(auth_enabled=False, authenticated=True)
+            return _build_auth_status(authenticated=True)
+        if not auth_manager.password_enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="Passcode login is disabled. Please use Sign in with Google.",
+            )
 
         client_key = _client_ip(request)
         if auth_manager.is_rate_limited(client_key):
@@ -242,18 +329,9 @@ def create_app(
             raise HTTPException(status_code=401, detail="Incorrect passcode.")
 
         auth_manager.clear_attempts(client_key)
-        token = auth_manager.create_session_token()
-        https = _is_https_request(request)
-        response.set_cookie(
-            key=SESSION_COOKIE_NAME,
-            value=token,
-            max_age=SESSION_TTL_SECONDS,
-            httponly=True,
-            secure=https,
-            samesite="none" if https else "lax",
-            path="/",
-        )
-        return AuthStatusResponse(auth_enabled=True, authenticated=True)
+        user = SessionUser(method="passcode")
+        _set_session_cookie(request, response, user)
+        return _build_auth_status(authenticated=True, user=user)
 
     @api.post("/api/auth/logout", response_model=AuthStatusResponse)
     def auth_logout(request: Request, response: Response) -> AuthStatusResponse:
@@ -264,10 +342,7 @@ def create_app(
             secure=https,
             samesite="none" if https else "lax",
         )
-        return AuthStatusResponse(
-            auth_enabled=auth_manager.enabled,
-            authenticated=not auth_manager.enabled,
-        )
+        return _build_auth_status(authenticated=not auth_manager.enabled)
 
     @api.get("/api/voices", dependencies=[Depends(require_auth)])
     def list_voices() -> dict[str, object]:

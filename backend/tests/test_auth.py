@@ -1,4 +1,4 @@
-"""Unit tests for backend/auth.py (passcode auth, tokens, and rate limiting)."""
+"""Unit and API tests for backend/auth.py (Google Sign-In + passcode + rate limiting)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from tts_engine import TTSEngine  # noqa: E402
 
 
 def test_disabled_auth_allows_everything() -> None:
-    auth = AuthManager(password=None)
+    auth = AuthManager(password=None, google_client_id=None)
     assert auth.enabled is False
     assert auth.verify_password("anything") is True
     assert auth.verify_session_token(None) is True
@@ -32,11 +32,8 @@ def test_password_verification_and_signed_tokens() -> None:
 
     token = auth.create_session_token(now=1000)
     assert auth.verify_session_token(token, now=1500) is True
-    # Expired token fails
     assert auth.verify_session_token(token, now=5000) is False
-    # Tampered signature fails
     assert auth.verify_session_token(token + "x", now=1500) is False
-    # Missing/malformed token fails
     assert auth.verify_session_token("", now=1500) is False
     assert auth.verify_session_token("not-a-valid-token", now=1500) is False
 
@@ -51,12 +48,9 @@ def test_login_rate_limiting() -> None:
 
     auth.record_failed_attempt("1.2.3.4", now=120)
     assert auth.is_rate_limited("1.2.3.4", now=125) is True
-    # Different IP is unaffected
     assert auth.is_rate_limited("5.6.7.8", now=125) is False
-    # Window expiry resets limit
     assert auth.is_rate_limited("1.2.3.4", now=190) is False
 
-    # Manual clear on successful login resets immediately
     auth.record_failed_attempt("1.2.3.4", now=200)
     auth.record_failed_attempt("1.2.3.4", now=201)
     auth.record_failed_attempt("1.2.3.4", now=202)
@@ -71,16 +65,17 @@ def test_api_passcode_lock_login_and_logout_flow(tmp_path: Path) -> None:
     auth = AuthManager(password="my-cloud-pass", max_attempts=2, window_seconds=60)
     client = TestClient(create_app(engine=engine, db=db, auth=auth))
 
-    # Health and auth status are public
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["auth_enabled"] is True
 
     r_status = client.get("/api/auth/status")
     assert r_status.status_code == 200
-    assert r_status.json() == {"auth_enabled": True, "authenticated": False}
+    assert r_status.json()["auth_enabled"] is True
+    assert r_status.json()["authenticated"] is False
+    assert r_status.json()["password_enabled"] is True
+    assert r_status.json()["google_enabled"] is False
 
-    # Protected routes return 401 before unlocking
     assert client.get("/api/voices").status_code == 401
     assert client.get("/api/history").status_code == 401
     assert (
@@ -89,27 +84,128 @@ def test_api_passcode_lock_login_and_logout_flow(tmp_path: Path) -> None:
     )
     assert client.get("/api/audio/sample.wav").status_code == 401
 
-    # Wrong password returns 401; exceeding max_attempts returns 429
     assert client.post("/api/auth/login", json={"password": "bad1"}).status_code == 401
     assert client.post("/api/auth/login", json={"password": "bad2"}).status_code == 401
     assert client.post("/api/auth/login", json={"password": "my-cloud-pass"}).status_code == 429
 
-    # Clear attempts (simulating window reset) and unlock cleanly
     auth.clear_attempts("testclient")
     r_login = client.post("/api/auth/login", json={"password": "my-cloud-pass"})
     assert r_login.status_code == 200
-    assert r_login.json() == {"auth_enabled": True, "authenticated": True}
+    assert r_login.json()["authenticated"] is True
 
-    # Protected routes now succeed with the HttpOnly session cookie
-    assert client.get("/api/auth/status").json() == {
-        "auth_enabled": True,
-        "authenticated": True,
-    }
+    assert client.get("/api/auth/status").json()["authenticated"] is True
     assert client.get("/api/history").status_code == 200
     assert client.get("/api/voices").status_code == 200
 
-    # Logout clears cookie and locks protected routes again
     r_logout = client.post("/api/auth/logout")
     assert r_logout.status_code == 200
-    assert r_logout.json() == {"auth_enabled": True, "authenticated": False}
+    assert r_logout.json()["authenticated"] is False
     assert client.get("/api/history").status_code == 401
+
+
+def test_google_sign_in_with_gmail_allowlist(tmp_path: Path) -> None:
+    def fake_google_verifier(credential: str, client_id: str) -> dict[str, object]:
+        assert client_id == "fake-client-id.apps.googleusercontent.com"
+        if credential == "valid-owner-token":
+            return {
+                "iss": "https://accounts.google.com",
+                "email": "Owner@Gmail.com",
+                "email_verified": True,
+                "name": "Studio Owner",
+            }
+        if credential == "valid-stranger-token":
+            return {
+                "iss": "https://accounts.google.com",
+                "email": "stranger@gmail.com",
+                "email_verified": True,
+                "name": "Stranger",
+            }
+        if credential == "unverified-email-token":
+            return {
+                "iss": "https://accounts.google.com",
+                "email": "owner@gmail.com",
+                "email_verified": False,
+                "name": "Owner",
+            }
+        raise ValueError("Invalid token signature")
+
+    engine = TTSEngine(output_dir=tmp_path / "audio")
+    db = HistoryDatabase(db_path=tmp_path / "history.db")
+    auth = AuthManager(
+        google_client_id="fake-client-id.apps.googleusercontent.com",
+        allowed_emails={"owner@gmail.com"},
+        google_verifier=fake_google_verifier,
+    )
+    client = TestClient(create_app(engine=engine, db=db, auth=auth))
+
+    # Auth status exposes public client ID for Google button, keeps routes locked
+    status = client.get("/api/auth/status").json()
+    assert status["auth_enabled"] is True
+    assert status["authenticated"] is False
+    assert status["google_enabled"] is True
+    assert status["google_client_id"] == "fake-client-id.apps.googleusercontent.com"
+    assert status["password_enabled"] is False
+    assert client.get("/api/history").status_code == 401
+
+    # Invalid JWT -> 401
+    assert (
+        client.post("/api/auth/google", json={"credential": "forged-jwt-token"}).status_code
+        == 401
+    )
+
+    # Unverified email -> 401
+    assert (
+        client.post(
+            "/api/auth/google", json={"credential": "unverified-email-token"}
+        ).status_code
+        == 401
+    )
+
+    # Verified Gmail NOT in ALLOWED_EMAILS -> 403 Forbidden
+    r_stranger = client.post(
+        "/api/auth/google", json={"credential": "valid-stranger-token"}
+    )
+    assert r_stranger.status_code == 403
+    assert "stranger@gmail.com" in r_stranger.json()["detail"]
+    assert client.get("/api/history").status_code == 401
+
+    # Allowed Gmail -> 200 OK, signed session cookie with email/name, studio unlocked
+    r_owner = client.post("/api/auth/google", json={"credential": "valid-owner-token"})
+    assert r_owner.status_code == 200
+    body = r_owner.json()
+    assert body["authenticated"] is True
+    assert body["user"] == {
+        "email": "owner@gmail.com",
+        "name": "Studio Owner",
+        "method": "google",
+    }
+
+    assert client.get("/api/history").status_code == 200
+    assert client.get("/api/auth/status").json()["user"]["email"] == "owner@gmail.com"
+
+    # Sign out re-locks studio
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/history").status_code == 401
+
+
+def test_google_sign_in_fails_closed_without_allowed_emails(tmp_path: Path) -> None:
+    def fake_verifier(credential: str, client_id: str) -> dict[str, object]:
+        return {
+            "iss": "accounts.google.com",
+            "email": "anyone@gmail.com",
+            "email_verified": True,
+            "name": "Anyone",
+        }
+
+    engine = TTSEngine(output_dir=tmp_path / "audio")
+    db = HistoryDatabase(db_path=tmp_path / "history.db")
+    auth = AuthManager(
+        google_client_id="fake-client-id.apps.googleusercontent.com",
+        allowed_emails=set(),
+        google_verifier=fake_verifier,
+    )
+    client = TestClient(create_app(engine=engine, db=db, auth=auth))
+
+    r = client.post("/api/auth/google", json={"credential": "some-valid-token"})
+    assert r.status_code == 403
+    assert "ALLOWED_EMAILS" in r.json()["detail"]

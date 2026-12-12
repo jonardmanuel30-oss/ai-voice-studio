@@ -71,3 +71,15 @@ def get_studio_password() -> str | None:
 def get_session_secret() -> str | None:
     raw = os.getenv("STUDIO_SESSION_SECRET", "").strip()
     return raw if raw else None
+
+
+def get_google_client_id() -> str | None:
+    raw = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    return raw if raw else None
+
+
+def get_allowed_emails() -> set[str]:
+    raw = os.getenv("ALLOWED_EMAILS", "").strip()
+    if not raw:
+        return set()
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
