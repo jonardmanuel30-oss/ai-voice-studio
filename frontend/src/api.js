@@ -79,6 +79,19 @@ export function loginWithPasscode(password) {
   );
 }
 
+export function loginWithGoogleCredential(credential) {
+  return requestJson(
+    "/api/auth/google",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ credential }),
+    },
+    "Cannot reach the backend to verify your Google account. Please try again.",
+    "Google Sign-In failed"
+  );
+}
+
 export function logoutSession() {
   return requestJson(
     "/api/auth/logout",

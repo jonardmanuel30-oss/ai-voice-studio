@@ -46,6 +46,12 @@ const DEFAULT_DIALOGUE_SCRIPT =
 export default function App() {
   const [studioMode, setStudioMode] = useState("single"); // single | dialogue
   const [authEnabled, setAuthEnabled] = useState(false);
+  const [authConfig, setAuthConfig] = useState({
+    googleEnabled: false,
+    googleClientId: null,
+    passwordEnabled: false,
+  });
+  const [currentUser, setCurrentUser] = useState(null);
   const [authState, setAuthState] = useState("checking"); // checking | locked | unlocked
   const [backendStatus, setBackendStatus] = useState("checking"); // checking | ready | offline
   const [maxChars, setMaxChars] = useState(DEFAULT_MAX_CHARS);
@@ -127,6 +133,13 @@ export default function App() {
       }
 
       setAuthEnabled(Boolean(authStatus.auth_enabled));
+      setAuthConfig({
+        googleEnabled: Boolean(authStatus.google_enabled),
+        googleClientId: authStatus.google_client_id || null,
+        passwordEnabled: Boolean(authStatus.password_enabled),
+      });
+      setCurrentUser(authStatus.user || null);
+
       if (authStatus.auth_enabled && !authStatus.authenticated) {
         setAuthState("locked");
         setBackendStatus("ready");
@@ -183,6 +196,7 @@ export default function App() {
       // Clear local state regardless of transient network error
     }
     setCurrentClip(null);
+    setCurrentUser(null);
     setHistoryItems([]);
     setAuthState("locked");
   };
@@ -369,7 +383,14 @@ export default function App() {
   const selectedVoiceObj = voices.find((v) => v.id === selectedVoice);
 
   if (authState === "locked") {
-    return <LoginGate onUnlocked={loadBackendData} />;
+    return (
+      <LoginGate
+        googleEnabled={authConfig.googleEnabled}
+        googleClientId={authConfig.googleClientId}
+        passwordEnabled={authConfig.passwordEnabled}
+        onUnlocked={loadBackendData}
+      />
+    );
   }
 
   return (
@@ -406,9 +427,15 @@ export default function App() {
             </button>
           )}
 
+          {authEnabled && authState === "unlocked" && currentUser?.email && (
+            <span className="user-pill" title={currentUser.name || currentUser.email}>
+              {currentUser.email}
+            </span>
+          )}
+
           {authEnabled && authState === "unlocked" && (
             <button type="button" className="secondary-btn" onClick={handleLogout}>
-              Lock
+              {currentUser?.method === "google" ? "Sign out" : "Lock"}
             </button>
           )}
         </div>
