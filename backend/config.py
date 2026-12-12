@@ -61,3 +61,13 @@ def get_onnx_num_threads() -> int | None:
     except ValueError:
         return None
     return value if value > 0 else None
+
+
+def get_studio_password() -> str | None:
+    raw = os.getenv("STUDIO_PASSWORD", "").strip()
+    return raw if raw else None
+
+
+def get_session_secret() -> str | None:
+    raw = os.getenv("STUDIO_SESSION_SECRET", "").strip()
+    return raw if raw else None
