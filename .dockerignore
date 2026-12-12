@@ -1,0 +1,30 @@
+# Git & IDE
+.git/
+.gitignore
+.vscode/
+
+# Python virtual environments & caches
+backend/.venv/
+backend/__pycache__/
+backend/tests/__pycache__/
+backend/.pytest_cache/
+*.pyc
+*.pyo
+
+# Frontend local artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local runtime data & downloaded models (fetched cleanly inside Dockerfile)
+models/
+generated_audio/
+*.wav
+*.mp3
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment files
+.env
+.env.local

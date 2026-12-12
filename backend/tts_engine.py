@@ -10,6 +10,7 @@ import time
 import uuid
 
 import numpy as np
+import onnxruntime as ort
 import soundfile as sf
 from kokoro_onnx import Kokoro
 
@@ -19,12 +20,19 @@ from audio_processor import (
     concatenate_audio_segments,
     split_text_into_chunks,
 )
+from config import (
+    PROJECT_ROOT,
+    get_model_path,
+    get_models_dir,
+    get_onnx_num_threads,
+    get_output_dir,
+    get_voices_path,
+)
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-MODELS_DIR = PROJECT_ROOT / "models" / "kokoro"
-DEFAULT_MODEL_PATH = MODELS_DIR / "kokoro-v1.0.onnx"
-DEFAULT_VOICES_PATH = MODELS_DIR / "voices-v1.0.bin"
-DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "generated_audio"
+MODELS_DIR = get_models_dir()
+DEFAULT_MODEL_PATH = get_model_path()
+DEFAULT_VOICES_PATH = get_voices_path()
+DEFAULT_OUTPUT_DIR = get_output_dir()
 
 MIN_SPEED = 0.5
 MAX_SPEED = 2.0
@@ -127,13 +135,15 @@ class TTSEngine:
 
     def __init__(
         self,
-        model_path: Path = DEFAULT_MODEL_PATH,
-        voices_path: Path = DEFAULT_VOICES_PATH,
-        output_dir: Path = DEFAULT_OUTPUT_DIR,
+        model_path: Path | None = None,
+        voices_path: Path | None = None,
+        output_dir: Path | None = None,
+        num_threads: int | None = None,
     ) -> None:
-        self.model_path = Path(model_path)
-        self.voices_path = Path(voices_path)
-        self.output_dir = Path(output_dir)
+        self.model_path = Path(model_path) if model_path is not None else get_model_path()
+        self.voices_path = Path(voices_path) if voices_path is not None else get_voices_path()
+        self.output_dir = Path(output_dir) if output_dir is not None else get_output_dir()
+        self.num_threads = num_threads if num_threads is not None else get_onnx_num_threads()
         self.previews_dir = self.output_dir / "previews"
         self._kokoro: Kokoro | None = None
         self._lock = threading.Lock()
@@ -162,7 +172,18 @@ class TTSEngine:
                     f"Missing Kokoro voices file at {self.voices_path}"
                 )
 
-            self._kokoro = Kokoro(str(self.model_path), str(self.voices_path))
+            if self.num_threads and self.num_threads > 0:
+                sess_options = ort.SessionOptions()
+                sess_options.intra_op_num_threads = self.num_threads
+                sess_options.inter_op_num_threads = 1
+                session = ort.InferenceSession(
+                    str(self.model_path),
+                    sess_options=sess_options,
+                    providers=["CPUExecutionProvider"],
+                )
+                self._kokoro = Kokoro.from_session(session, str(self.voices_path))
+            else:
+                self._kokoro = Kokoro(str(self.model_path), str(self.voices_path))
             return self._kokoro
 
     def load(self) -> None:

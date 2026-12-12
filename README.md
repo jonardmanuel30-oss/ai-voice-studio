@@ -1,3 +1,13 @@
+---
+title: AI Voice Studio
+emoji: 🎙️
+colorFrom: indigo
+colorTo: slate
+sdk: docker
+app_port: 7860
+short_description: Local & cloud Kokoro-82M TTS studio
+---
+
 # AI Voice Studio
 
 A local, $0 text-to-speech (TTS) desktop web app powered by **Kokoro-82M (ONNX)**, **FastAPI**, **SQLite**, and **React + Vite**. Runs 100% locally on CPU with no paid APIs or subscriptions.

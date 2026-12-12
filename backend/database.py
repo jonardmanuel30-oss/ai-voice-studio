@@ -8,8 +8,9 @@ from pathlib import Path
 import sqlite3
 import threading
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DB_PATH = PROJECT_ROOT / "ai_voice_studio.db"
+from config import get_db_path
+
+DEFAULT_DB_PATH = get_db_path()
 
 
 @dataclass(frozen=True)
@@ -31,8 +32,8 @@ class HistoryEntry:
 class HistoryDatabase:
     """Thread-safe local SQLite store for generated audio history."""
 
-    def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else get_db_path()
         self._lock = threading.Lock()
         self.initialize()
 

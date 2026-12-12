@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from pathlib import Path
 import re
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from config import get_cors_origins, get_frontend_dist_dir
 from database import HistoryDatabase, HistoryEntry
 from tts_engine import (
     DEFAULT_TURN_PAUSE_MS,
@@ -136,22 +139,25 @@ def _entry_to_response(entry: HistoryEntry, output_dir_resolved) -> HistoryItemR
 def create_app(
     engine: TTSEngine | None = None,
     db: HistoryDatabase | None = None,
+    frontend_dist_dir: Path | None = None,
 ) -> FastAPI:
     tts_engine = engine or TTSEngine()
     history_db = db or HistoryDatabase()
+    dist_dir = (
+        Path(frontend_dist_dir).resolve()
+        if frontend_dist_dir is not None
+        else get_frontend_dist_dir().resolve()
+    )
 
     api = FastAPI(
         title="AI Voice Studio API",
-        version="0.3.0",
-        description="Local, free text-to-speech API powered by Kokoro-82M (ONNX).",
+        version="0.4.0",
+        description="Local and cloud text-to-speech API powered by Kokoro-82M (ONNX).",
     )
 
     api.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-        ],
+        allow_origins=get_cors_origins(),
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["*"],
@@ -378,6 +384,34 @@ def create_app(
             path=str(candidate),
             media_type="audio/wav",
         )
+
+    index_html = dist_dir / "index.html"
+    assets_dir = dist_dir / "assets"
+    if index_html.is_file():
+        if assets_dir.is_dir():
+            api.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @api.get("/", include_in_schema=False)
+        def serve_spa_root() -> FileResponse:
+            return FileResponse(str(index_html))
+
+        @api.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa_fallback(full_path: str) -> FileResponse:
+            if full_path.startswith("api/") or full_path == "api":
+                raise HTTPException(status_code=404, detail="API endpoint not found.")
+            candidate = (dist_dir / full_path).resolve()
+            if candidate.is_file() and dist_dir in candidate.parents:
+                return FileResponse(str(candidate))
+            return FileResponse(str(index_html))
+    else:
+        @api.get("/", include_in_schema=False)
+        def api_root() -> dict[str, str]:
+            return {
+                "app": "AI Voice Studio API",
+                "status": "ok",
+                "docs": "/docs",
+                "health": "/api/health",
+            }
 
     return api
 
