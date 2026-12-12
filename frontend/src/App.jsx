@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiError,
   buildDownloadUrl,
   deleteHistoryItem,
+  fetchAuthStatus,
   fetchHealth,
   fetchHistory,
   fetchVoices,
   generateSpeech,
+  logoutSession,
   requestVoicePreview,
 } from "./api.js";
 import DialogueStudio from "./components/DialogueStudio.jsx";
 import HistoryPanel from "./components/HistoryPanel.jsx";
+import LoginGate from "./components/LoginGate.jsx";
 import { readPlainTextFile } from "./utils/dialogue.js";
 import "./App.css";
 
@@ -41,6 +45,8 @@ const DEFAULT_DIALOGUE_SCRIPT =
 
 export default function App() {
   const [studioMode, setStudioMode] = useState("single"); // single | dialogue
+  const [authEnabled, setAuthEnabled] = useState(false);
+  const [authState, setAuthState] = useState("checking"); // checking | locked | unlocked
   const [backendStatus, setBackendStatus] = useState("checking"); // checking | ready | offline
   const [maxChars, setMaxChars] = useState(DEFAULT_MAX_CHARS);
   const [voices, setVoices] = useState([]);
@@ -86,28 +92,48 @@ export default function App() {
     };
   }, []);
 
+  const handleApiFailure = useCallback((err, fallbackMessage) => {
+    if (err instanceof ApiError && err.status === 401) {
+      setAuthEnabled(true);
+      setAuthState("locked");
+      setErrorMessage("");
+      return;
+    }
+    setErrorMessage(err instanceof Error ? err.message : fallbackMessage);
+  }, []);
+
   const refreshHistory = useCallback(async () => {
     setIsHistoryLoading(true);
     try {
       const data = await fetchHistory(50);
       setHistoryItems(data.items || []);
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Failed to load generation history."
-      );
+      handleApiFailure(err, "Failed to load generation history.");
     } finally {
       setIsHistoryLoading(false);
     }
-  }, []);
+  }, [handleApiFailure]);
 
   const loadBackendData = useCallback(async () => {
     setBackendStatus("checking");
     setErrorMessage("");
     try {
-      const health = await fetchHealth();
+      const [health, authStatus] = await Promise.all([
+        fetchHealth(),
+        fetchAuthStatus(),
+      ]);
       if (typeof health.max_text_length === "number" && health.max_text_length > 0) {
         setMaxChars(health.max_text_length);
       }
+
+      setAuthEnabled(Boolean(authStatus.auth_enabled));
+      if (authStatus.auth_enabled && !authStatus.authenticated) {
+        setAuthState("locked");
+        setBackendStatus("ready");
+        return;
+      }
+      setAuthState("unlocked");
+
       if (!health.model_files_present) {
         setBackendStatus("offline");
         setErrorMessage(
@@ -137,10 +163,29 @@ export default function App() {
       }
       setBackendStatus("ready");
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthEnabled(true);
+        setAuthState("locked");
+        setBackendStatus("ready");
+        return;
+      }
+      setAuthState("unlocked");
       setBackendStatus("offline");
       setErrorMessage(err instanceof Error ? err.message : "Failed to connect to backend.");
     }
   }, []);
+
+  const handleLogout = async () => {
+    stopPreviewPlayback();
+    try {
+      await logoutSession();
+    } catch {
+      // Clear local state regardless of transient network error
+    }
+    setCurrentClip(null);
+    setHistoryItems([]);
+    setAuthState("locked");
+  };
 
   useEffect(() => {
     loadBackendData();
@@ -217,7 +262,7 @@ export default function App() {
     } catch (err) {
       setIsPreviewPlaying(false);
       setPreviewStatusNote("");
-      setErrorMessage(err instanceof Error ? err.message : "Voice preview failed.");
+      handleApiFailure(err, "Voice preview failed.");
     } finally {
       setIsPreviewLoading(false);
     }
@@ -268,9 +313,7 @@ export default function App() {
       setHistoryItems((prev) => prev.filter((item) => item.id !== id));
       setCurrentClip((prev) => (prev && prev.id === id ? null : prev));
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Could not delete history entry."
-      );
+      handleApiFailure(err, "Could not delete history entry.");
     } finally {
       setDeletingHistoryId(null);
     }
@@ -317,13 +360,17 @@ export default function App() {
       });
       handleClipGenerated(result);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Audio generation failed.");
+      handleApiFailure(err, "Audio generation failed.");
     } finally {
       setIsGenerating(false);
     }
   };
 
   const selectedVoiceObj = voices.find((v) => v.id === selectedVoice);
+
+  if (authState === "locked") {
+    return <LoginGate onUnlocked={loadBackendData} />;
+  }
 
   return (
     <div className="studio-shell">
@@ -356,6 +403,12 @@ export default function App() {
           {backendStatus === "offline" && (
             <button type="button" className="secondary-btn" onClick={loadBackendData}>
               Retry
+            </button>
+          )}
+
+          {authEnabled && authState === "unlocked" && (
+            <button type="button" className="secondary-btn" onClick={handleLogout}>
+              Lock
             </button>
           )}
         </div>

@@ -1,7 +1,15 @@
 /**
- * Client helpers for talking to the local AI Voice Studio FastAPI backend.
- * Requests go to /api/... and are proxied to http://127.0.0.1:8000 by Vite in dev.
+ * Client helpers for talking to the AI Voice Studio FastAPI backend.
+ * Requests go to /api/... (proxied by Vite in dev, or served directly in single-server mode).
  */
+
+export class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
 
 async function parseErrorMessage(response, fallbackMessage) {
   try {
@@ -20,141 +28,129 @@ async function parseErrorMessage(response, fallbackMessage) {
   return fallbackMessage;
 }
 
-export async function fetchHealth() {
+async function requestJson(url, options, networkError, fallbackError) {
   let response;
   try {
-    response = await fetch("/api/health");
+    response = await fetch(url, {
+      credentials: "same-origin",
+      ...options,
+    });
   } catch {
-    throw new Error(
-      "Cannot reach the local backend. Start FastAPI on port 8000 and click Retry."
-    );
+    throw new ApiError(networkError, 0);
   }
   if (!response.ok) {
-    throw new Error(
-      await parseErrorMessage(response, `Backend health check failed (${response.status}).`)
+    const message = await parseErrorMessage(
+      response,
+      `${fallbackError} (${response.status}).`
     );
+    throw new ApiError(message, response.status);
   }
   return response.json();
 }
 
-export async function fetchVoices() {
-  let response;
-  try {
-    response = await fetch("/api/voices");
-  } catch {
-    throw new Error(
-      "Cannot reach the local backend at http://127.0.0.1:8000. Make sure Uvicorn is running."
-    );
-  }
-  if (!response.ok) {
-    throw new Error(
-      await parseErrorMessage(response, `Could not load voices (${response.status}).`)
-    );
-  }
-  return response.json();
+export function fetchHealth() {
+  return requestJson(
+    "/api/health",
+    { method: "GET" },
+    "Cannot reach the AI Voice Studio backend. Make sure the server is running and click Retry.",
+    "Backend health check failed"
+  );
 }
 
-export async function generateSpeech({ text, voice, lang, speed }) {
-  let response;
-  try {
-    response = await fetch("/api/generate", {
+export function fetchAuthStatus() {
+  return requestJson(
+    "/api/auth/status",
+    { method: "GET" },
+    "Cannot reach the AI Voice Studio backend. Make sure the server is running.",
+    "Could not check login status"
+  );
+}
+
+export function loginWithPasscode(password) {
+  return requestJson(
+    "/api/auth/login",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    },
+    "Cannot reach the backend to unlock. Please try again.",
+    "Unlock failed"
+  );
+}
+
+export function logoutSession() {
+  return requestJson(
+    "/api/auth/logout",
+    { method: "POST" },
+    "Cannot reach the backend to lock session.",
+    "Logout failed"
+  );
+}
+
+export function fetchVoices() {
+  return requestJson(
+    "/api/voices",
+    { method: "GET" },
+    "Cannot reach the backend to load voices.",
+    "Could not load voices"
+  );
+}
+
+export function generateSpeech({ text, voice, lang, speed }) {
+  return requestJson(
+    "/api/generate",
+    {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text, voice, lang, speed }),
-    });
-  } catch {
-    throw new Error(
-      "Lost connection to the local backend. Check that Uvicorn is still running."
-    );
-  }
-  if (!response.ok) {
-    throw new Error(
-      await parseErrorMessage(response, `Speech generation failed (${response.status}).`)
-    );
-  }
-  return response.json();
+    },
+    "Lost connection to the backend during generation.",
+    "Speech generation failed"
+  );
 }
 
-export async function generateDialogue({ segments, pauseMs = 320 }) {
-  let response;
-  try {
-    response = await fetch("/api/generate-dialogue", {
+export function generateDialogue({ segments, pauseMs = 320 }) {
+  return requestJson(
+    "/api/generate-dialogue",
+    {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         segments,
         pause_ms: pauseMs,
       }),
-    });
-  } catch {
-    throw new Error(
-      "Lost connection to the local backend. Check that Uvicorn is still running."
-    );
-  }
-  if (!response.ok) {
-    throw new Error(
-      await parseErrorMessage(
-        response,
-        `Multi-speaker generation failed (${response.status}).`
-      )
-    );
-  }
-  return response.json();
+    },
+    "Lost connection to the backend during multi-speaker generation.",
+    "Multi-speaker generation failed"
+  );
 }
 
-export async function requestVoicePreview(voiceId) {
-  let response;
-  try {
-    response = await fetch(`/api/voices/${encodeURIComponent(voiceId)}/preview`, {
-      method: "POST",
-    });
-  } catch {
-    throw new Error(
-      "Cannot reach the local backend to preview this voice. Check that Uvicorn is running."
-    );
-  }
-  if (!response.ok) {
-    throw new Error(
-      await parseErrorMessage(response, `Voice preview failed (${response.status}).`)
-    );
-  }
-  return response.json();
+export function requestVoicePreview(voiceId) {
+  return requestJson(
+    `/api/voices/${encodeURIComponent(voiceId)}/preview`,
+    { method: "POST" },
+    "Cannot reach the backend to preview this voice.",
+    "Voice preview failed"
+  );
 }
 
-export async function fetchHistory(limit = 50) {
-  let response;
-  try {
-    response = await fetch(`/api/history?limit=${encodeURIComponent(limit)}`);
-  } catch {
-    throw new Error(
-      "Cannot reach the local backend to load history. Check that Uvicorn is running."
-    );
-  }
-  if (!response.ok) {
-    throw new Error(
-      await parseErrorMessage(response, `Could not load history (${response.status}).`)
-    );
-  }
-  return response.json();
+export function fetchHistory(limit = 50) {
+  return requestJson(
+    `/api/history?limit=${encodeURIComponent(limit)}`,
+    { method: "GET" },
+    "Cannot reach the backend to load history.",
+    "Could not load history"
+  );
 }
 
-export async function deleteHistoryItem(id) {
-  let response;
-  try {
-    response = await fetch(`/api/history/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
-  } catch {
-    throw new Error(
-      "Cannot reach the local backend to delete history item. Check that Uvicorn is running."
-    );
-  }
-  if (!response.ok) {
-    throw new Error(
-      await parseErrorMessage(response, `Could not delete history entry (${response.status}).`)
-    );
-  }
-  return response.json();
+export function deleteHistoryItem(id) {
+  return requestJson(
+    `/api/history/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+    "Cannot reach the backend to delete history item.",
+    "Could not delete history entry"
+  );
 }
 
 export function buildDownloadUrl(audioUrl, customFilename) {
