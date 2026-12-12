@@ -24,7 +24,15 @@ from auth import (
     normalize_and_validate_email,
     verify_password_hash,
 )
-from config import get_cors_origins, get_frontend_dist_dir, get_max_history_items
+from config import (
+    get_admin_emails,
+    get_cors_origins,
+    get_free_daily_char_limit,
+    get_frontend_dist_dir,
+    get_max_history_items,
+    get_pro_checkout_url,
+    get_pro_daily_char_limit,
+)
 from database import HistoryDatabase, HistoryEntry
 from tts_engine import (
     DEFAULT_TURN_PAUSE_MS,
@@ -149,6 +157,14 @@ class AuthStatusResponse(BaseModel):
     user: AuthUserResponse | None = None
 
 
+class UsageResponse(BaseModel):
+    plan: str
+    used_today: int
+    daily_limit: int
+    remaining_today: int | None = None
+    checkout_url: str | None = None
+
+
 def _is_https_request(request: Request) -> bool:
     forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
     if forwarded_proto:
@@ -207,6 +223,10 @@ def create_app(
     frontend_dist_dir: Path | None = None,
     auth: AuthManager | None = None,
     max_history_items: int | None = None,
+    free_daily_char_limit: int | None = None,
+    pro_daily_char_limit: int | None = None,
+    admin_emails: set[str] | None = None,
+    pro_checkout_url: str | None = None,
 ) -> FastAPI:
     tts_engine = engine or TTSEngine()
     history_db = db or HistoryDatabase()
@@ -215,6 +235,24 @@ def create_app(
         max(0, int(max_history_items))
         if max_history_items is not None
         else get_max_history_items()
+    )
+    free_limit = (
+        max(0, int(free_daily_char_limit))
+        if free_daily_char_limit is not None
+        else get_free_daily_char_limit()
+    )
+    pro_limit = (
+        max(0, int(pro_daily_char_limit))
+        if pro_daily_char_limit is not None
+        else get_pro_daily_char_limit()
+    )
+    admins = (
+        {e.strip().lower() for e in admin_emails if e.strip()}
+        if admin_emails is not None
+        else get_admin_emails()
+    )
+    checkout_url = (
+        pro_checkout_url if pro_checkout_url is not None else get_pro_checkout_url()
     )
     dist_dir = (
         Path(frontend_dist_dir).resolve()
@@ -276,17 +314,61 @@ def create_app(
             "auth_enabled": auth_manager.enabled,
         }
 
+    def _resolve_user_plan(user: SessionUser) -> str:
+        if not user.email:
+            return "pro"
+        normalized = user.email.strip().lower()
+        if normalized in admins:
+            return "pro"
+        db_user = history_db.get_user(normalized)
+        return db_user.plan if db_user is not None else "free"
+
+    def _get_usage_summary(user: SessionUser) -> UsageResponse:
+        plan = _resolve_user_plan(user)
+        if not user.email:
+            return UsageResponse(
+                plan="pro",
+                used_today=0,
+                daily_limit=0,
+                remaining_today=None,
+                checkout_url=checkout_url,
+            )
+        limit = pro_limit if plan == "pro" else free_limit
+        used = history_db.get_daily_usage(user.email)
+        remaining = max(0, limit - used) if limit > 0 else None
+        return UsageResponse(
+            plan=plan,
+            used_today=used,
+            daily_limit=limit,
+            remaining_today=remaining,
+            checkout_url=checkout_url,
+        )
+
+    def _enforce_quota(user: SessionUser, requested_chars: int) -> None:
+        if not user.email or requested_chars <= 0:
+            return
+        summary = _get_usage_summary(user)
+        if summary.daily_limit > 0 and (summary.used_today + requested_chars) > summary.daily_limit:
+            remaining = summary.remaining_today or 0
+            if summary.plan == "free":
+                detail = (
+                    f"Daily Free limit reached ({summary.used_today:,} / {summary.daily_limit:,} characters used today; "
+                    f"{remaining:,} remaining). Upgrade to Pro for {pro_limit:,} characters/day or try again tomorrow."
+                )
+            else:
+                detail = (
+                    f"Daily Pro limit reached ({summary.used_today:,} / {summary.daily_limit:,} characters used today). "
+                    f"Your quota resets at 00:00 UTC."
+                )
+            raise HTTPException(status_code=402, detail=detail)
+
     def _build_auth_status(
         authenticated: bool,
         user: SessionUser | None = None,
     ) -> AuthStatusResponse:
         user_payload = None
         if authenticated and user is not None and user.method != "none":
-            plan = "free"
-            if user.email:
-                db_user = history_db.get_user(user.email)
-                if db_user is not None:
-                    plan = db_user.plan
+            plan = _resolve_user_plan(user)
             user_payload = AuthUserResponse(
                 email=user.email,
                 name=user.name,
@@ -506,6 +588,12 @@ def create_app(
         )
         return _build_auth_status(authenticated=not auth_manager.enabled)
 
+    @api.get("/api/usage", response_model=UsageResponse)
+    def get_usage(
+        current_user: SessionUser = Depends(require_auth),
+    ) -> UsageResponse:
+        return _get_usage_summary(current_user)
+
     @api.get("/api/voices", dependencies=[Depends(require_auth)])
     def list_voices() -> dict[str, object]:
         try:
@@ -567,6 +655,8 @@ def create_app(
         payload: GenerateRequest,
         current_user: SessionUser = Depends(require_auth),
     ) -> GenerateResponse:
+        cleaned_chars = len(payload.text.strip())
+        _enforce_quota(current_user, cleaned_chars)
         try:
             result = tts_engine.generate_wav(
                 text=payload.text,
@@ -580,6 +670,9 @@ def create_app(
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except TTSGenerationError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        if current_user.email:
+            history_db.record_usage(current_user.email, cleaned_chars)
 
         saved = history_db.add_entry(
             entry_id=result.id,
@@ -621,6 +714,8 @@ def create_app(
         payload: GenerateDialogueRequest,
         current_user: SessionUser = Depends(require_auth),
     ) -> GenerateResponse:
+        total_chars = sum(len(seg.text.strip()) for seg in payload.segments)
+        _enforce_quota(current_user, total_chars)
         engine_segments = [
             DialogueSegmentInput(
                 speaker=seg.speaker.strip(),
@@ -642,6 +737,9 @@ def create_app(
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except TTSGenerationError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        if current_user.email:
+            history_db.record_usage(current_user.email, total_chars)
 
         formatted_script = "\n".join(
             f"{seg.speaker.strip()}: {seg.text.strip()}" for seg in payload.segments

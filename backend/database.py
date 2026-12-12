@@ -124,6 +124,23 @@ class HistoryDatabase:
                 ON generations (filename)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS usage_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_email TEXT NOT NULL,
+                    chars_used INTEGER NOT NULL,
+                    usage_date TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_usage_owner_date
+                ON usage_logs (owner_email, usage_date)
+                """
+            )
 
     @staticmethod
     def _row_to_user(row: sqlite3.Row) -> UserRecord:
@@ -227,6 +244,56 @@ class HistoryDatabase:
                 "UPDATE users SET last_login_at = ? WHERE email = ?",
                 (now_iso, normalized_email),
             )
+
+    def set_user_plan(self, email: str, plan: str) -> None:
+        normalized_email = email.strip().lower()
+        clean_plan = plan.strip().lower() or "free"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET plan = ? WHERE email = ?",
+                (clean_plan, normalized_email),
+            )
+
+    def record_usage(
+        self,
+        owner_email: str,
+        chars_used: int,
+        usage_date: str | None = None,
+    ) -> None:
+        """Append immutable daily character usage so deleting clips cannot bypass quotas."""
+        normalized_owner = owner_email.strip().lower()
+        if not normalized_owner or chars_used <= 0:
+            return
+        now = datetime.now(timezone.utc)
+        day_str = usage_date or now.strftime("%Y-%m-%d")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO usage_logs (owner_email, chars_used, usage_date, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (normalized_owner, int(chars_used), day_str, now.isoformat()),
+            )
+
+    def get_daily_usage(
+        self,
+        owner_email: str,
+        usage_date: str | None = None,
+    ) -> int:
+        normalized_owner = owner_email.strip().lower()
+        if not normalized_owner:
+            return 0
+        day_str = usage_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(chars_used), 0) AS total
+                FROM usage_logs
+                WHERE owner_email = ? AND usage_date = ?
+                """,
+                (normalized_owner, day_str),
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
 
     def get_user(self, email: str) -> UserRecord | None:
         normalized_email = email.strip().lower()

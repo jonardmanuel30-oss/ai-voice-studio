@@ -6,6 +6,7 @@ import {
   fetchAuthStatus,
   fetchHealth,
   fetchHistory,
+  fetchUsage,
   fetchVoices,
   generateSpeech,
   logoutSession,
@@ -14,6 +15,8 @@ import {
 import DialogueStudio from "./components/DialogueStudio.jsx";
 import HistoryPanel from "./components/HistoryPanel.jsx";
 import LoginGate from "./components/LoginGate.jsx";
+import PricingModal from "./components/PricingModal.jsx";
+import UsageBar from "./components/UsageBar.jsx";
 import { readPlainTextFile } from "./utils/dialogue.js";
 import "./App.css";
 
@@ -80,6 +83,8 @@ export default function App() {
   const [historyItems, setHistoryItems] = useState([]);
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [deletingHistoryId, setDeletingHistoryId] = useState(null);
+  const [usage, setUsage] = useState(null);
+  const [isPricingOpen, setIsPricingOpen] = useState(false);
 
   const stopPreviewPlayback = useCallback(() => {
     if (previewAudioRef.current) {
@@ -106,7 +111,19 @@ export default function App() {
       setErrorMessage("");
       return;
     }
+    if (err instanceof ApiError && err.status === 402) {
+      setIsPricingOpen(true);
+    }
     setErrorMessage(err instanceof Error ? err.message : fallbackMessage);
+  }, []);
+
+  const refreshUsage = useCallback(async () => {
+    try {
+      const data = await fetchUsage();
+      setUsage(data);
+    } catch {
+      // Usage refresh failure is non-fatal
+    }
   }, []);
 
   const refreshHistory = useCallback(async () => {
@@ -157,15 +174,17 @@ export default function App() {
         return;
       }
 
-      const [voicesData, historyData] = await Promise.all([
+      const [voicesData, historyData, usageData] = await Promise.all([
         fetchVoices(),
         fetchHistory(50),
+        fetchUsage(),
       ]);
       const loadedVoices = voicesData.voices || [];
       const loadedLanguages = voicesData.languages || [];
       setVoices(loadedVoices);
       setLanguages(loadedLanguages);
       setHistoryItems(historyData.items || []);
+      setUsage(usageData);
 
       if (loadedVoices.length > 0) {
         const hasDefault = loadedVoices.some((v) => v.id === "af_heart");
@@ -202,6 +221,8 @@ export default function App() {
     setCurrentClip(null);
     setCurrentUser(null);
     setHistoryItems([]);
+    setUsage(null);
+    setIsPricingOpen(false);
     setAuthState("locked");
   };
 
@@ -345,6 +366,7 @@ export default function App() {
     };
     setCurrentClip(clip);
     setHistoryItems((prev) => [clip, ...prev.filter((item) => item.id !== clip.id)]);
+    refreshUsage();
   };
 
   const trimmedText = text.trim();
@@ -445,6 +467,10 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {backendStatus === "ready" && (
+        <UsageBar usage={usage} onOpenUpgrade={() => setIsPricingOpen(true)} />
+      )}
 
       <nav className="mode-tabs" aria-label="Narration mode">
         <button
@@ -753,6 +779,12 @@ export default function App() {
           onRefresh={refreshHistory}
         />
       )}
+
+      <PricingModal
+        isOpen={isPricingOpen}
+        usage={usage}
+        onClose={() => setIsPricingOpen(false)}
+      />
 
       <footer className="studio-footer">
         <span>AI Voice Studio</span>

@@ -140,6 +140,15 @@ export function logoutSession() {
   );
 }
 
+export function fetchUsage() {
+  return requestJson(
+    "/api/usage",
+    { method: "GET" },
+    "Unable to load usage quota right now.",
+    "Could not load usage"
+  );
+}
+
 export function fetchVoices() {
   return requestJson(
     "/api/voices",

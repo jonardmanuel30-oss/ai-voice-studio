@@ -110,3 +110,41 @@ def get_max_history_items() -> int:
     except ValueError:
         return 100
     return max(0, value)
+
+
+def get_free_daily_char_limit() -> int:
+    """Daily character allowance for Free plan users (0 disables limit)."""
+    raw = os.getenv("FREE_DAILY_CHAR_LIMIT", "").strip()
+    if not raw:
+        return 3000
+    try:
+        value = int(raw)
+    except ValueError:
+        return 3000
+    return max(0, value)
+
+
+def get_pro_daily_char_limit() -> int:
+    """Daily character allowance for Pro plan users (0 disables limit)."""
+    raw = os.getenv("PRO_DAILY_CHAR_LIMIT", "").strip()
+    if not raw:
+        return 100000
+    try:
+        value = int(raw)
+    except ValueError:
+        return 100000
+    return max(0, value)
+
+
+def get_admin_emails() -> set[str]:
+    """Comma-separated owner/admin emails granted automatic Pro access."""
+    raw = os.getenv("ADMIN_EMAILS", "").strip()
+    if not raw:
+        return set()
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def get_pro_checkout_url() -> str | None:
+    """Optional external checkout URL (Lemon Squeezy / Paddle) for Pro upgrades."""
+    raw = os.getenv("PRO_CHECKOUT_URL", "").strip()
+    return raw if raw else None
