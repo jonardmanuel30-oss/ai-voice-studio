@@ -83,3 +83,15 @@ def get_allowed_emails() -> set[str]:
     if not raw:
         return set()
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def get_max_history_items() -> int:
+    """Maximum saved generations to retain (0 disables auto-pruning)."""
+    raw = os.getenv("MAX_HISTORY_ITEMS", "").strip()
+    if not raw:
+        return 100
+    try:
+        value = int(raw)
+    except ValueError:
+        return 100
+    return max(0, value)

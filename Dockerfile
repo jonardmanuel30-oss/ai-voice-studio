@@ -18,6 +18,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MODELS_DIR=/app/models/kokoro \
     FRONTEND_DIST_DIR=/app/frontend/dist \
     ONNX_NUM_THREADS=2 \
+    MAX_HISTORY_ITEMS=100 \
     PORT=7860
 
 # System libraries required by soundfile (libsndfile1), phonemizer (espeak-ng), and model fetch (curl)

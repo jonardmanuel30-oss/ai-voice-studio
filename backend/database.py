@@ -177,3 +177,22 @@ class HistoryDatabase:
                 return None
             conn.execute("DELETE FROM generations WHERE id = ?", (entry_id,))
         return self._row_to_entry(row)
+
+    def prune_oldest(self, max_items: int) -> list[HistoryEntry]:
+        """Keep at most max_items newest entries; delete and return any pruned entries."""
+        if max_items <= 0:
+            return []
+        with self._lock, self._connect() as conn:
+            stale_rows = conn.execute(
+                """
+                SELECT * FROM generations
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT -1 OFFSET ?
+                """,
+                (int(max_items),),
+            ).fetchall()
+            if not stale_rows:
+                return []
+            stale_ids = [(str(row["id"]),) for row in stale_rows]
+            conn.executemany("DELETE FROM generations WHERE id = ?", stale_ids)
+        return [self._row_to_entry(row) for row in stale_rows]

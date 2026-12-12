@@ -20,7 +20,7 @@ from auth import (
     SESSION_TTL_SECONDS,
     SessionUser,
 )
-from config import get_cors_origins, get_frontend_dist_dir
+from config import get_cors_origins, get_frontend_dist_dir, get_max_history_items
 from database import HistoryDatabase, HistoryEntry
 from tts_engine import (
     DEFAULT_TURN_PAUSE_MS,
@@ -188,10 +188,16 @@ def create_app(
     db: HistoryDatabase | None = None,
     frontend_dist_dir: Path | None = None,
     auth: AuthManager | None = None,
+    max_history_items: int | None = None,
 ) -> FastAPI:
     tts_engine = engine or TTSEngine()
     history_db = db or HistoryDatabase()
     auth_manager = auth if auth is not None else AuthManager.from_env()
+    retention_limit = (
+        max(0, int(max_history_items))
+        if max_history_items is not None
+        else get_max_history_items()
+    )
     dist_dir = (
         Path(frontend_dist_dir).resolve()
         if frontend_dist_dir is not None
@@ -200,7 +206,7 @@ def create_app(
 
     api = FastAPI(
         title="AI Voice Studio API",
-        version="0.5.0",
+        version="0.6.0",
         description="Local and cloud text-to-speech API powered by Kokoro-82M (ONNX).",
     )
 
@@ -222,6 +228,23 @@ def create_app(
                 detail="Authentication required. Please unlock AI Voice Studio.",
             )
 
+    def _delete_audio_file_if_present(filename: str) -> bool:
+        if not SAFE_WAV_FILENAME_RE.match(filename) or ".." in filename:
+            return False
+        output_root = tts_engine.output_dir.resolve()
+        candidate = (output_root / filename).resolve()
+        if candidate.parent == output_root and candidate.is_file():
+            candidate.unlink()
+            return True
+        return False
+
+    def _prune_excess_history() -> None:
+        if retention_limit <= 0:
+            return
+        pruned_entries = history_db.prune_oldest(max_items=retention_limit)
+        for entry in pruned_entries:
+            _delete_audio_file_if_present(entry.filename)
+
     @api.get("/api/health")
     def health() -> dict[str, object]:
         return {
@@ -229,6 +252,7 @@ def create_app(
             "model_files_present": tts_engine.is_model_files_present(),
             "model_loaded": tts_engine.is_loaded(),
             "max_text_length": MAX_TEXT_LENGTH,
+            "max_history_items": retention_limit,
             "auth_enabled": auth_manager.enabled,
         }
 
@@ -430,6 +454,7 @@ def create_app(
             generation_seconds=result.generation_seconds,
             chunks_count=result.chunks_count,
         )
+        _prune_excess_history()
 
         return GenerateResponse(
             id=saved.id,
@@ -491,6 +516,7 @@ def create_app(
             generation_seconds=result.generation_seconds,
             chunks_count=result.chunks_count,
         )
+        _prune_excess_history()
 
         return GenerateResponse(
             id=saved.id,
@@ -533,16 +559,7 @@ def create_app(
         if deleted_entry is None:
             raise HTTPException(status_code=404, detail="History entry not found.")
 
-        file_deleted = False
-        if (
-            SAFE_WAV_FILENAME_RE.match(deleted_entry.filename)
-            and ".." not in deleted_entry.filename
-        ):
-            output_root = tts_engine.output_dir.resolve()
-            candidate = (output_root / deleted_entry.filename).resolve()
-            if candidate.parent == output_root and candidate.is_file():
-                candidate.unlink()
-                file_deleted = True
+        file_deleted = _delete_audio_file_if_present(deleted_entry.filename)
 
         return DeleteHistoryResponse(
             deleted=True,

@@ -78,3 +78,22 @@ def test_api_root_returns_helpful_json_when_dist_missing(tmp_path: Path) -> None
     r_root = client.get("/")
     assert r_root.status_code == 200
     assert r_root.json()["docs"] == "/docs"
+
+
+def test_auto_pruning_removes_oldest_history_and_wav_file(tmp_path: Path) -> None:
+    audio_dir = tmp_path / "pruned_audio"
+    engine = TTSEngine(output_dir=audio_dir)
+    db = HistoryDatabase(db_path=tmp_path / "pruned_history.db")
+    client = TestClient(create_app(engine=engine, db=db, max_history_items=2))
+
+    # Generate 3 short clips when cap is 2
+    first = client.post("/api/generate", json={"text": "One.", "voice": "af_heart"}).json()
+    second = client.post("/api/generate", json={"text": "Two.", "voice": "af_heart"}).json()
+    third = client.post("/api/generate", json={"text": "Three.", "voice": "af_heart"}).json()
+
+    items = client.get("/api/history").json()["items"]
+    assert [item["id"] for item in items] == [third["id"], second["id"]]
+    # Oldest WAV file should be deleted from disk automatically
+    assert not (audio_dir / first["filename"]).exists()
+    assert (audio_dir / second["filename"]).is_file()
+    assert (audio_dir / third["filename"]).is_file()

@@ -86,3 +86,28 @@ def test_entries_persist_across_database_reopen(tmp_path: Path) -> None:
     assert len(entries) == 1
     assert entries[0].id == "restart01"
     assert entries[0].text == "Still here after restart!"
+
+
+def test_prune_oldest_keeps_newest_and_returns_pruned(tmp_path: Path) -> None:
+    db = HistoryDatabase(db_path=tmp_path / "prune.db")
+    for idx in range(5):
+        db.add_entry(
+            entry_id=f"item{idx}",
+            text=f"Line {idx}",
+            voice="af_heart",
+            lang="en-us",
+            speed=1.0,
+            filename=f"tts_{idx}.wav",
+            duration_seconds=1.0,
+            sample_rate=24000,
+            file_size_bytes=48000,
+            generation_seconds=0.5,
+            created_at=f"2026-12-12T10:0{idx}:00+00:00",
+        )
+
+    pruned = db.prune_oldest(max_items=2)
+    assert [e.id for e in pruned] == ["item2", "item1", "item0"]
+    assert [e.id for e in db.list_entries()] == ["item4", "item3"]
+    # max_items=0 disables pruning
+    assert db.prune_oldest(max_items=0) == []
+    assert len(db.list_entries()) == 2
