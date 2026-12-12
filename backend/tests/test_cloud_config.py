@@ -16,6 +16,8 @@ from config import (  # noqa: E402
     get_cors_origins,
     get_data_dir,
     get_db_path,
+    get_low_memory_mode,
+    get_model_filename,
     get_models_dir,
     get_onnx_num_threads,
     get_output_dir,
@@ -31,6 +33,8 @@ def test_env_config_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
 
     monkeypatch.setenv("DATA_DIR", str(data_dir))
     monkeypatch.setenv("MODELS_DIR", str(models_dir))
+    monkeypatch.setenv("MODEL_FILENAME", "kokoro-v1.0.int8.onnx")
+    monkeypatch.setenv("LOW_MEMORY_MODE", "true")
     monkeypatch.setenv("CORS_ORIGINS", "https://example.hf.space, https://my.app/")
     monkeypatch.setenv("ONNX_NUM_THREADS", "2")
 
@@ -38,6 +42,8 @@ def test_env_config_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     assert get_output_dir() == data_dir.resolve() / "generated_audio"
     assert get_db_path() == data_dir.resolve() / "ai_voice_studio.db"
     assert get_models_dir() == models_dir.resolve()
+    assert get_model_filename() == "kokoro-v1.0.int8.onnx"
+    assert get_low_memory_mode() is True
     assert get_cors_origins() == ["https://example.hf.space", "https://my.app"]
     assert get_onnx_num_threads() == 2
 
@@ -97,3 +103,19 @@ def test_auto_pruning_removes_oldest_history_and_wav_file(tmp_path: Path) -> Non
     assert not (audio_dir / first["filename"]).exists()
     assert (audio_dir / second["filename"]).is_file()
     assert (audio_dir / third["filename"]).is_file()
+
+
+def test_low_memory_int8_engine_generates_audio(tmp_path: Path) -> None:
+    int8_path = get_models_dir() / "kokoro-v1.0.int8.onnx"
+    if not int8_path.is_file():
+        pytest.skip("INT8 model not present locally")
+
+    engine = TTSEngine(
+        model_path=int8_path,
+        output_dir=tmp_path / "int8_audio",
+        num_threads=1,
+        low_memory=True,
+    )
+    result = engine.generate_wav(text="Render free tier test.", voice="af_heart")
+    assert result.file_path.is_file()
+    assert result.duration_seconds > 0.5

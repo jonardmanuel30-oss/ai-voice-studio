@@ -23,8 +23,13 @@ def get_models_dir() -> Path:
     return Path(raw).resolve() if raw else (PROJECT_ROOT / "models" / "kokoro")
 
 
+def get_model_filename() -> str:
+    raw = os.getenv("MODEL_FILENAME", "").strip()
+    return raw if raw else "kokoro-v1.0.onnx"
+
+
 def get_model_path() -> Path:
-    return get_models_dir() / "kokoro-v1.0.onnx"
+    return get_models_dir() / get_model_filename()
 
 
 def get_voices_path() -> Path:
@@ -61,6 +66,11 @@ def get_onnx_num_threads() -> int | None:
     except ValueError:
         return None
     return value if value > 0 else None
+
+
+def get_low_memory_mode() -> bool:
+    raw = os.getenv("LOW_MEMORY_MODE", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 def get_studio_password() -> str | None:

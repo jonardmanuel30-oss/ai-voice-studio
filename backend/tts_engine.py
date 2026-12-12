@@ -22,6 +22,7 @@ from audio_processor import (
 )
 from config import (
     PROJECT_ROOT,
+    get_low_memory_mode,
     get_model_path,
     get_models_dir,
     get_onnx_num_threads,
@@ -139,11 +140,13 @@ class TTSEngine:
         voices_path: Path | None = None,
         output_dir: Path | None = None,
         num_threads: int | None = None,
+        low_memory: bool | None = None,
     ) -> None:
         self.model_path = Path(model_path) if model_path is not None else get_model_path()
         self.voices_path = Path(voices_path) if voices_path is not None else get_voices_path()
         self.output_dir = Path(output_dir) if output_dir is not None else get_output_dir()
         self.num_threads = num_threads if num_threads is not None else get_onnx_num_threads()
+        self.low_memory = low_memory if low_memory is not None else get_low_memory_mode()
         self.previews_dir = self.output_dir / "previews"
         self._kokoro: Kokoro | None = None
         self._lock = threading.Lock()
@@ -172,10 +175,14 @@ class TTSEngine:
                     f"Missing Kokoro voices file at {self.voices_path}"
                 )
 
-            if self.num_threads and self.num_threads > 0:
+            if self.low_memory or (self.num_threads and self.num_threads > 0):
                 sess_options = ort.SessionOptions()
-                sess_options.intra_op_num_threads = self.num_threads
-                sess_options.inter_op_num_threads = 1
+                if self.num_threads and self.num_threads > 0:
+                    sess_options.intra_op_num_threads = self.num_threads
+                    sess_options.inter_op_num_threads = 1
+                if self.low_memory:
+                    sess_options.enable_mem_pattern = False
+                    sess_options.enable_cpu_mem_arena = False
                 session = ort.InferenceSession(
                     str(self.model_path),
                     sess_options=sess_options,
