@@ -1,3 +1,7 @@
 kokoro-onnx==0.4.7
 onnxruntime==1.32.0
 soundfile==0.14.0
+fastapi==0.168.0
+uvicorn==0.56.0
+pytest==9.2.0
+httpx==0.29.0
