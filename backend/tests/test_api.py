@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 from pathlib import Path
 import sys
+import zipfile
 
 from fastapi.testclient import TestClient
 import pytest
@@ -95,6 +96,14 @@ def test_generate_and_fetch_wav_audio(api_client: TestClient) -> None:
     dl_resp = api_client.get(f"{body['audio_url']}?download=true&name=my_custom_clip")
     assert dl_resp.status_code == 200
     assert 'filename="my_custom_clip.wav"' in dl_resp.headers.get("content-disposition", "")
+
+    # Synced .srt subtitles are automatically generated and downloadable
+    assert body["subtitles_url"] == f"/api/audio/{body['filename']}/subtitles"
+    srt_resp = api_client.get(f"{body['subtitles_url']}?name=my_custom_clip")
+    assert srt_resp.status_code == 200
+    assert "00:00:00,000 -->" in srt_resp.text
+    assert "Hello from the FastAPI backend!" in srt_resp.text
+    assert 'filename="my_custom_clip.srt"' in srt_resp.headers.get("content-disposition", "")
 
 
 def test_generate_validation_errors(api_client: TestClient) -> None:
@@ -270,8 +279,37 @@ def test_generate_multi_speaker_dialogue_endpoint(
     assert sample_rate == 24000
     assert len(samples) > 0
 
+    # Synced .srt subtitles and per-speaker .zip bundle are both downloadable
+    assert body["subtitles_url"] == f"/api/audio/{body['filename']}/subtitles"
+    assert body["bundle_url"] == f"/api/audio/{body['filename']}/bundle"
+    srt_resp = client.get(body["subtitles_url"])
+    assert srt_resp.status_code == 200
+    assert "Alice: Welcome to our local studio!" in srt_resp.text
+    assert "George: Brilliant to be here today." in srt_resp.text
+
+    zip_resp = client.get(f"{body['bundle_url']}?name=podcast_ep1")
+    assert zip_resp.status_code == 200
+    assert 'filename="podcast_ep1.zip"' in zip_resp.headers.get("content-disposition", "")
+    with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+        names = set(zf.namelist())
+        assert {
+            "00_full_dialogue.wav",
+            "01_Alice.wav",
+            "02_George.wav",
+            "subtitles.srt",
+            "script.txt",
+        }.issubset(names)
+
     # Saved cleanly in SQLite history
     history = client.get("/api/history").json()["items"]
     assert len(history) == 1
+    assert history[0]["subtitles_url"] == body["subtitles_url"]
+    assert history[0]["bundle_url"] == body["bundle_url"]
     assert "Alice: Welcome to our local studio!" in history[0]["text"]
     assert "George: Brilliant to be here today." in history[0]["text"]
+
+    # Deleting history removes WAV, SRT, and ZIP cleanly
+    assert client.delete(f"/api/history/{body['id']}").status_code == 200
+    assert client.get(body["audio_url"]).status_code == 404
+    assert client.get(body["subtitles_url"]).status_code == 404
+    assert client.get(body["bundle_url"]).status_code == 404

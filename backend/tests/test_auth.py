@@ -242,9 +242,10 @@ def test_open_google_sign_in_and_multi_user_isolation(tmp_path: Path) -> None:
     assert len(alice_client.get("/api/history").json()["items"]) == 1
     assert alice_client.get(alice_clip["audio_url"]).status_code == 200
 
-    # Bob CANNOT see, play, or delete Alice's clip
+    # Bob CANNOT see, play, download subtitles, or delete Alice's clip
     assert bob_client.get("/api/history").json()["items"] == []
     assert bob_client.get(alice_clip["audio_url"]).status_code == 404
+    assert bob_client.get(alice_clip["subtitles_url"]).status_code == 404
     assert bob_client.delete(f"/api/history/{alice_clip['id']}").status_code == 404
 
     # Alice's clip is still intact

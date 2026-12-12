@@ -86,6 +86,8 @@ class GenerateResponse(BaseModel):
     text: str
     filename: str
     audio_url: str
+    subtitles_url: str | None = None
+    bundle_url: str | None = None
     voice: str
     lang: str
     speed: float
@@ -181,29 +183,46 @@ def _client_ip(request: Request) -> str:
     return "unknown"
 
 
-def _sanitize_download_name(raw_name: str | None, fallback_filename: str) -> str:
+def _sanitize_download_name(
+    raw_name: str | None,
+    fallback_filename: str,
+    extension: str = ".wav",
+) -> str:
+    ext = extension if extension.startswith(".") else f".{extension}"
     if not raw_name or not raw_name.strip():
         return fallback_filename
     stem = raw_name.strip()
-    if stem.lower().endswith(".wav"):
-        stem = stem[:-4]
+    for known in (".wav", ".srt", ".zip"):
+        if stem.lower().endswith(known):
+            stem = stem[: -len(known)]
+            break
     cleaned = SAFE_DOWNLOAD_STEM_RE.sub("_", stem).strip("_-")
     if not cleaned:
         return fallback_filename
-    return f"{cleaned[:80]}.wav"
+    return f"{cleaned[:80]}{ext}"
 
 
 def _entry_to_response(entry: HistoryEntry, output_dir_resolved) -> HistoryItemResponse:
     audio_exists = False
+    subtitles_url: str | None = None
+    bundle_url: str | None = None
     if SAFE_WAV_FILENAME_RE.match(entry.filename) and ".." not in entry.filename:
         candidate = (output_dir_resolved / entry.filename).resolve()
-        audio_exists = candidate.parent == output_dir_resolved and candidate.is_file()
+        if candidate.parent == output_dir_resolved:
+            audio_exists = candidate.is_file()
+            stem = candidate.stem
+            if (output_dir_resolved / f"{stem}.srt").is_file():
+                subtitles_url = f"/api/audio/{entry.filename}/subtitles"
+            if (output_dir_resolved / f"{stem}.zip").is_file():
+                bundle_url = f"/api/audio/{entry.filename}/bundle"
 
     return HistoryItemResponse(
         id=entry.id,
         text=entry.text,
         filename=entry.filename,
         audio_url=f"/api/audio/{entry.filename}",
+        subtitles_url=subtitles_url,
+        bundle_url=bundle_url,
         voice=entry.voice,
         lang=entry.lang,
         speed=entry.speed,
@@ -291,10 +310,18 @@ def create_app(
             return False
         output_root = tts_engine.output_dir.resolve()
         candidate = (output_root / filename).resolve()
-        if candidate.parent == output_root and candidate.is_file():
+        if candidate.parent != output_root:
+            return False
+        deleted_main = False
+        if candidate.is_file():
             candidate.unlink()
-            return True
-        return False
+            deleted_main = True
+        stem = candidate.stem
+        for sidecar_ext in (".srt", ".zip"):
+            sidecar = (output_root / f"{stem}{sidecar_ext}").resolve()
+            if sidecar.parent == output_root and sidecar.is_file():
+                sidecar.unlink()
+        return deleted_main
 
     def _prune_excess_history() -> None:
         if retention_limit <= 0:
@@ -695,6 +722,12 @@ def create_app(
             text=saved.text,
             filename=saved.filename,
             audio_url=f"/api/audio/{saved.filename}",
+            subtitles_url=(
+                f"/api/audio/{saved.filename}/subtitles" if result.srt_filename else None
+            ),
+            bundle_url=(
+                f"/api/audio/{saved.filename}/bundle" if result.bundle_filename else None
+            ),
             voice=saved.voice,
             lang=saved.lang,
             speed=saved.speed,
@@ -765,6 +798,12 @@ def create_app(
             text=saved.text,
             filename=saved.filename,
             audio_url=f"/api/audio/{saved.filename}",
+            subtitles_url=(
+                f"/api/audio/{saved.filename}/subtitles" if result.srt_filename else None
+            ),
+            bundle_url=(
+                f"/api/audio/{saved.filename}/bundle" if result.bundle_filename else None
+            ),
             voice=saved.voice,
             lang=saved.lang,
             speed=saved.speed,
@@ -850,6 +889,58 @@ def create_app(
         return FileResponse(
             path=str(candidate),
             media_type="audio/wav",
+        )
+
+    def _resolve_owned_sidecar(
+        filename: str,
+        sidecar_ext: str,
+        current_user: SessionUser,
+    ) -> Path:
+        if not SAFE_WAV_FILENAME_RE.match(filename) or ".." in filename:
+            raise HTTPException(status_code=400, detail="Invalid audio filename.")
+
+        if current_user.email:
+            record = history_db.get_entry_by_filename(filename)
+            if (
+                record is not None
+                and record.owner_email
+                and record.owner_email != current_user.email
+            ):
+                raise HTTPException(status_code=404, detail="File not found.")
+
+        output_root = tts_engine.output_dir.resolve()
+        wav_path = (output_root / filename).resolve()
+        sidecar = (output_root / f"{wav_path.stem}{sidecar_ext}").resolve()
+        if sidecar.parent != output_root or not sidecar.is_file():
+            raise HTTPException(status_code=404, detail="Export file not found.")
+        return sidecar
+
+    @api.get("/api/audio/{filename}/subtitles")
+    def get_audio_subtitles(
+        filename: str,
+        name: str | None = Query(default=None),
+        current_user: SessionUser = Depends(require_auth),
+    ) -> FileResponse:
+        srt_path = _resolve_owned_sidecar(filename, ".srt", current_user)
+        download_name = _sanitize_download_name(name, srt_path.name, extension=".srt")
+        return FileResponse(
+            path=str(srt_path),
+            media_type="text/plain; charset=utf-8",
+            filename=download_name,
+        )
+
+    @api.get("/api/audio/{filename}/bundle")
+    def get_audio_bundle(
+        filename: str,
+        name: str | None = Query(default=None),
+        current_user: SessionUser = Depends(require_auth),
+    ) -> FileResponse:
+        zip_path = _resolve_owned_sidecar(filename, ".zip", current_user)
+        download_name = _sanitize_download_name(name, zip_path.name, extension=".zip")
+        return FileResponse(
+            path=str(zip_path),
+            media_type="application/zip",
+            filename=download_name,
         )
 
     index_html = dist_dir / "index.html"
